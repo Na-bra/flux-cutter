@@ -361,6 +361,22 @@
   .picks .empty { font-size: .8rem; color: var(--muted); margin: 0; }
   .picks .hint { font-family: var(--mono); font-size: .62rem; letter-spacing: .04em; color: var(--faint); }
 
+  /* ------------------------------------------------- one tab per video */
+  /* Every video scanned in the video view keeps its cards in a tab of its
+     own (#71). Hidden until there are two, so one video looks as it did. */
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 12px; }
+  .tabs .tab { display: inline-flex; align-items: center; border: 1px solid var(--rule); border-radius: 4px; background: var(--sunk); max-width: 18rem; }
+  .tabs .tab.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .tabs .tab > button { border: 0; background: transparent; color: var(--ink); font-size: .76rem; }
+  .tabs .tab .open { display: inline-flex; align-items: center; gap: 7px; min-width: 0; height: 28px; padding: 0 4px 0 9px; }
+  .tabs .tab .open b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tabs .tab .count { font-family: var(--mono); font-size: .62rem; color: var(--faint); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  /* Finished while another tab was showing, and not looked at yet. */
+  .tabs .tab .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; }
+  .tabs .tab .close { height: 28px; width: 24px; padding: 0; color: var(--faint); font-size: .85rem; line-height: 1; }
+  .tabs .tab .close:hover { color: var(--signal); }
+  .tabs .tab button:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
+
   /* A name offered from earlier videos: a question until someone answers. */
   .suggested { font-style: italic; color: var(--signal); font-weight: 500; }
   .suggest { margin-top: 10px; padding: 9px 10px; border: 1px dashed var(--signal); border-radius: 5px; font-size: .76rem; color: var(--muted); }
@@ -612,6 +628,9 @@
 
   <div class="stage">
     <div class="gallery">
+      <!-- One tab per video scanned in the video view, so a second scan
+           does not take the first one's cards away. -->
+      <div class="tabs" id="tabs" role="group" aria-label="Videos scanned" hidden></div>
       <div class="gallery-head">
         <h2 id="galleryTitle">Who's in this video</h2>
         <span class="meta" id="galleryMeta"></span>
@@ -746,7 +765,7 @@
   // `queue` is the jobs lined up as Python last listed them, and `running`
   // the id of the one in front: what says whether the window is locked, and
   // whether a job taking the queue is a new one to announce.
-  let state = { video: "", folder: "", picked: [], castSource: "folder", adding: false, view: "video", people: [], selected: [], busy: null, queue: [], running: 0, previewToken: 0, pack: "", planFoot: "", drawn: { video: null, folder: null } };
+  let state = { video: "", folder: "", picked: [], castSource: "folder", adding: false, view: "video", people: [], selected: [], busy: null, queue: [], running: 0, previewToken: 0, pack: "", planFoot: "", drawn: { video: null, folder: null }, tabs: [], tabProgress: {} };
 
   // Whether the view showing is one of the two that draw a cast of several
   // videos. Everything about a cast -- the cards, the corrections, the
@@ -815,6 +834,7 @@
     document.querySelectorAll("#viewSeg button").forEach(b =>
       b.setAttribute("aria-pressed", b.dataset.view === view));
     showSource();
+    drawTabs();
     $("galleryTitle").textContent =
       view === "folder" ? "Who's in this folder" : view === "videos" ? "Who's in these videos" : "Who's in this video";
     // A cast belongs to the view that scanned it, so the other cast view
@@ -1053,6 +1073,19 @@
       : await pywebview.api.start_scan(state.video, $("mode").value, Number($("interval").value));
     if (r.queue) drawQueue(r);
     if (!r.started && r.reason) status("<b>" + esc(r.reason) + "</b>");
+    if (r.started && r.tabs) {
+      state.tabs = r.tabs;
+      drawTabs();
+      // Another video gets a tab of its own and leaves the cards on screen
+      // alone, so the source box goes back to saying whose cards they are.
+      const showing = state.tabs.find(t => t.active);
+      if (showing && showing.path !== state.video) {
+        const queued = state.video.split(/[\\/]/).pop();
+        state.video = showing.path;
+        showSource();
+        status("<b>" + esc(queued) + " is in the queue.</b> Its cards go in a tab of their own.");
+      }
+    }
   });
 
   $("exportBtn").addEventListener("click", async () => {
@@ -1153,7 +1186,15 @@
   });
 
   window.onStatus = (d) => status("<b>" + d.text + "</b>");
-  window.onScanProgress = (d) => { setBar(d.fraction); $("statusTime").textContent = clock(d.timestamp); };
+  window.onScanProgress = (d) => {
+    setBar(d.fraction);
+    $("statusTime").textContent = clock(d.timestamp);
+    if (!d.video) return;
+    state.tabProgress[d.video] = d.fraction;
+    $("tabs").querySelectorAll("[data-count]").forEach(c => {
+      if (c.dataset.count === d.video) c.textContent = Math.round(d.fraction * 100) + "%";
+    });
+  };
   window.onDownload = (d) => { setBar(d.fraction); status("<b>Downloading " + d.description + "…</b>"); };
   window.onExportProgress = (d) => { setBar(d.fraction); $("statusTime").textContent = d.done + " / " + d.total; };
   window.onScanCancelled = () => { idle(); setBar(0); status("<b>Scan cancelled.</b>"); };
@@ -1199,15 +1240,119 @@
         : "<b>Scan complete.</b> ") +
       d.people.length + " people in " + d.frames + " sampled frames."
     );
-    $("galleryMeta").textContent = "sorted by screen time";
-
     state.drawn.video = d;
     drawPeople(d);
+    showScanMeta(d);
+  };
 
+  function showScanMeta(d) {
+    $("galleryMeta").textContent = "sorted by screen time";
     const u = $("unassigned");
     u.hidden = false;
     u.innerHTML = "<b>" + d.unassigned + " detections unassigned</b> — below the screen-time cutoff, or rejected as non-faces. Nothing is discarded.";
+  }
+
+  // ------------------------------------------------- one tab per video
+  //
+  // Every video scanned in the video view keeps its cards, and everything
+  // left on them -- who is chosen, the cut list, the pack length, the file
+  // name -- in a tab of its own (#71). A scan finishing in a tab that is
+  // not showing puts a dot on it rather than taking the screen over.
+
+  window.onTabs = (d) => {
+    state.tabs = d.tabs || [];
+    for (const path of Object.keys(state.tabProgress)) {
+      if (!state.tabs.some(t => t.path === path && t.state === "scanning")) delete state.tabProgress[path];
+    }
+    drawTabs();
   };
+  // The tab showing went -- its scan was cancelled before it had cards --
+  // so the one beside it is shown instead.
+  window.onTabOpened = (d) => showTab(d);
+
+  function drawTabs() {
+    const box = $("tabs");
+    const shown = state.view === "video" && state.tabs.length > 1;
+    box.hidden = !shown;
+    box.innerHTML = shown ? state.tabs.map(tabHtml).join("") : "";
+  }
+
+  function tabHtml(t) {
+    const name = esc(t.name);
+    const progress = state.tabProgress[t.path];
+    const people = t.people === null ? "" : t.people + (t.people === 1 ? " person" : " people");
+    const count = t.state === "scanning" ? (progress === undefined ? "scanning…" : Math.round(progress * 100) + "%")
+      : t.state === "waiting" ? (people ? people + " · waiting" : "waiting")
+      : people;
+    return `<span class="tab${t.active ? " on" : ""}">
+        <button type="button" class="open" data-tab="${esc(t.path)}" aria-current="${t.active}" title="${esc(t.path)}">
+          <b>${name}</b><span class="count" data-count="${esc(t.path)}">${count}</span>${t.fresh ? '<span class="dot" title="Scanned while you were on another tab"></span>' : ""}
+        </button>
+        <button type="button" class="close" data-close="${esc(t.path)}" title="Close ${name}" aria-label="Close ${name}">&times;</button>
+      </span>`;
+  }
+
+  const showingTab = () => (state.tabs.find(t => t.active) || {}).path;
+
+  $("tabs").addEventListener("click", async (e) => {
+    const close = e.target.closest("button[data-close]");
+    if (close) {
+      const was = showingTab();
+      const r = await pywebview.api.close_tab(close.dataset.close, $("fname").value);
+      // Only the tab showing being closed changes what is on screen.
+      if (r.closed && r.path !== was) await showTab(r);
+      else { state.tabs = r.tabs || state.tabs; drawTabs(); }
+      return;
+    }
+    const open = e.target.closest("button[data-tab]");
+    if (!open || open.dataset.tab === showingTab()) return;
+    const r = await pywebview.api.open_tab(open.dataset.tab, $("fname").value);
+    if (r.opened) await showTab(r);
+  });
+
+  // A tab back on screen as it was left: its cards, who was chosen and
+  // their rail, the cut list as edited, the pack length, the file name.
+  async function showTab(r) {
+    state.tabs = r.tabs || [];
+    drawTabs();
+    state.drawn.video = r.video;
+    if (r.path) state.video = r.path;
+    if (state.view !== "video") return;
+    showSource();
+    if (r.filename) $("fname").value = r.filename;
+    if (r.format) $("fmt").value = r.format;
+    state.pack = r.pack || "";
+    $("pack").value = state.pack;
+    showPack({ pack: null });
+    if (!r.video) {
+      state.people = []; state.selected = [];
+      $("fixups").hidden = true; $("picked").hidden = true; $("strip").hidden = true;
+      $("exportBtn").disabled = true;
+      $("unassigned").hidden = true; $("galleryMeta").textContent = "";
+      closeCuts();
+      const name = esc((r.path || "").split(/[\\/]/).pop());
+      $("grid").innerHTML = !r.state ? "<p>Press Scan for people.</p>"
+        : "<p>" + name + (r.state === "waiting" ? " is waiting its turn in the queue." : " is being scanned.") + "</p>";
+      $("foot").textContent = "Choose a person to export.";
+      showMaximum(null);
+      return;
+    }
+    drawPeople(r.video);
+    showScanMeta(r.video);
+    if (!r.selection) {
+      $("foot").textContent = "Choose a person to export.";
+      showMaximum(null);
+      return;
+    }
+    state.selected = r.selection.indexes;
+    updateFixups();
+    document.querySelectorAll("#grid .card").forEach(c =>
+      c.setAttribute("aria-pressed", state.selected.includes(Number(c.dataset.i))));
+    showVideoRail(r.selection);
+    // The list as it was left, edits and all, rather than the plan's summary.
+    const d = await pywebview.api.cut_list();
+    if (d.accepted && d.planned) showCutSummary(d);
+  }
 
   function drawPeople(d) {
     state.people = d.people;
@@ -1819,6 +1964,11 @@
       return;
     }
 
+    showVideoRail(r);
+  });
+
+  // The rail for the people chosen in one video.
+  function showVideoRail(r) {
     showPicked(r);
     $("foot").textContent =
       "Cuts " + r.cuts + " segments and joins them into one file." +
@@ -1827,7 +1977,7 @@
     showSuggestion();
     refreshCuts();
     showPackOfSelection();
-  });
+  }
 
   // Frames from the reel itself, so the numbers above are not the only
   // thing standing between a click and a multi-minute encode.

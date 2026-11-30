@@ -238,6 +238,62 @@ def _edit_note(operation: str, indexes: list[int], name: str = "") -> str:
     return f"Discarded {named}."
 
 
+# What a video's tab keeps while another tab is showing: the scan, the
+# settings it ran under, who is chosen, the file name suggested for them,
+# the format, and the scene pack length. The rest of the bridge is the
+# window as a whole -- the queue, the folder view, the library.
+_TAB_STATE = (
+    "_scan_result",
+    "_scan_settings",
+    "_selected",
+    "_suggested_filename",
+    "_format",
+    "_pack_seconds",
+)
+
+# The cut list and what the scene pack was built from. Kept with the tab
+# only while the list is the video view's: once a cast has been chosen in
+# the folder view, these describe the cast's reel, and the tab's own list
+# is planned again from its selection when it is next opened.
+_TAB_CUTS = (
+    "_cuts",
+    "_plan",
+    "_pack_pieces",
+    "_pack_waiting",
+    "_pack_missing",
+    "_stopped_looking",
+    "_pack_edge_loss",
+    # Keyed by a cut's video position, which in the video view is always
+    # 0: the tab's own video, and nobody else's.
+    "_frame_seconds",
+)
+
+
+@dataclasses.dataclass(eq=False)
+class _VideoTab:
+    """One video scanned in the video view, and what was left on it.
+
+    The tab showing keeps its state in the bridge's own attributes, as the
+    one video in the window always did, so everything that reads them --
+    choosing, the cut list, the pack, export -- reads the tab on screen
+    without knowing tabs exist. A tab not showing keeps the same attributes
+    in `saved` (`_TAB_STATE`, `_TAB_CUTS`) until it is opened again.
+    """
+
+    path: Path
+    # "waiting" in the queue, "scanning", or "ready" with a scan to show.
+    state: str = "waiting"
+    # Its scan finished while another tab was showing, and it has not been
+    # looked at since: the dot on the tab.
+    fresh: bool = False
+    # The queued scan that will fill it, while there is one.
+    job: int | None = None
+    saved: dict | None = None
+    # What the file name box held when the tab was left. The page's, not
+    # Python's: the box can hold a name typed by hand.
+    filename: str = ""
+
+
 class Bridge:
     """What the page may ask Python to do.
 
@@ -341,6 +397,14 @@ class Bridge:
         # video position -> how long one frame of it lasts, since probing
         # opens the file and the answer cannot change under us.
         self._frame_seconds: dict[int, float] = {}
+        # Every video scanned in the video view this session, in the order
+        # they were first scanned, and the one on screen. A second video
+        # scanned is a second tab rather than the end of the first one's
+        # cards (#71). `_tabs_lock` because a scan finishes on the runner
+        # thread while the page can be switching tabs on its own.
+        self._tabs: list[_VideoTab] = []
+        self._active_tab: _VideoTab | None = None
+        self._tabs_lock = threading.RLock()
 
     # ------------------------------------------------------------- helpers
 
@@ -371,11 +435,12 @@ class Bridge:
         """
         return self._queue.active()
 
-    def _start(self, target, *args, **about) -> None:
+    def _start(self, target, *args, **about) -> jobs.Job | None:
         """Queues `target(*args)`, to run when the jobs before it are done.
 
         `about` is what the queue needs to draw the job and to know what it
-        reads; see `jobs.JobQueue.add`.
+        reads; see `jobs.JobQueue.add`. Returns the job, or None when the
+        queue already holds one with the same key.
         """
 
         def run(cancel: threading.Event) -> None:
@@ -383,7 +448,31 @@ class Bridge:
             self._cancel = cancel
             target(*args)
 
-        self._queue.add(run, **about)
+        return self._queue.add(run, **about)
+
+    def _busy_with(self, video: Path) -> bool:
+        """Whether a queued job reads or rewrites this one video.
+
+        What the video view's corrections are refused for. A merge on one
+        tab cannot disturb an export of another tab's video, or a scan of a
+        third, so they no longer wait for the whole queue to empty (#71).
+        A scan of a folder or a set of videos counts whatever is in it: it
+        can be reading this very video, and writing the kept scan that a
+        correction here writes too.
+        """
+        wanted = str(video)
+        for job in self._queue.jobs():
+            key = job.key or ()
+            if key[:1] == ("scan",):
+                if key[1] == wanted:
+                    return True
+            elif job.kind == "scan":
+                return True
+            if key[:1] == ("shots",) and any(path == wanted for path, _ in key[1]):
+                return True
+            if any(str(getattr(needed, "video_path", "")) == wanted for needed in job.needs):
+                return True
+        return False
 
     # ------------------------------------------------------------ the queue
 
@@ -451,9 +540,208 @@ class Bridge:
         """
         if owned is None or owned is self._scan_result or owned is self._folder:
             return
+        # A tab not on screen still has its scan to show when it is opened.
+        if any(owned is self._result_of(tab) for tab in self._tabs):
+            return
         if self._queue.holds(owned):
             return
         owned.close()
+
+    # ---------------------------------------------------------------- tabs
+
+    def _result_of(self, tab: _VideoTab) -> ScanResult | None:
+        """The scan a tab shows: the bridge's own while it is on screen."""
+        if tab is self._active_tab:
+            return self._scan_result
+        return (tab.saved or {}).get("_scan_result")
+
+    def _tab_for(self, video: Path) -> _VideoTab | None:
+        wanted = str(video)
+        return next((tab for tab in self._tabs if str(tab.path) == wanted), None)
+
+    def _adopt(self) -> None:
+        """Gives a scan already on screen a tab of its own, if it has none.
+
+        Every scan the window makes arrives through a tab, so this is for
+        one put there some other way -- which is how the tests load one.
+        """
+        if self._active_tab is None and self._scan_result is not None:
+            tab = _VideoTab(path=self._scan_result.video_path, state="ready")
+            self._tabs.insert(0, tab)
+            self._active_tab = tab
+
+    def _stash(self, tab: _VideoTab, filename: str) -> None:
+        """Puts the tab on screen away, with everything that was left on it."""
+        saved = {name: getattr(self, name) for name in _TAB_STATE}
+        if self._cuts_view == "video":
+            saved.update({name: getattr(self, name) for name in _TAB_CUTS})
+        tab.saved = saved
+        tab.filename = filename
+
+    def _unstash(self, tab: _VideoTab | None) -> None:
+        """Puts a tab's state back on screen -- or an empty video view for None.
+
+        A tab opened for the first time takes the scene pack length already
+        in use, as a new scan always did: a pack of each episode is one
+        length typed once. Opened again, it has its own.
+        """
+        saved = (tab.saved if tab is not None else None) or {}
+        result = saved.get("_scan_result")
+        self._scan_result = result
+        self._scan_settings = saved.get("_scan_settings")
+        self._selected = list(saved.get("_selected", []))
+        self._suggested_filename = saved.get("_suggested_filename", "")
+        self._format = saved.get(
+            "_format",
+            export_format_for(result.video_path) if result is not None else self._format,
+        )
+        if "_pack_seconds" in saved:
+            self._pack_seconds = saved["_pack_seconds"]
+        self._preview_token += 1
+        self._cuts_view = "video"
+        if "_cuts" in saved:
+            for name in _TAB_CUTS:
+                setattr(self, name, saved[name])
+            if self._pack_missing:
+                # Waiting on shots when it was left, which may have been
+                # found since. Edits to a list with no pack on are kept:
+                # only the pieces the longest-pack figure rests on are
+                # worked out again.
+                kept = self._cuts
+                packed = self._packed(self._plan)
+                self._cuts = packed if self._pack_seconds is not None else kept
+        else:
+            self._frame_seconds = {}
+            self._rebuild_cuts()
+        if tab is not None:
+            tab.saved = None
+
+    def _tabs_payload(self) -> dict:
+        """The tabs as the page draws them, and which one is on screen."""
+        tabs = []
+        for tab in self._tabs:
+            result = self._result_of(tab)
+            tabs.append(
+                {
+                    "path": str(tab.path),
+                    "name": tab.path.name,
+                    "state": tab.state,
+                    "people": len(result.people) if result is not None else None,
+                    "fresh": tab.fresh,
+                    "active": tab is self._active_tab,
+                }
+            )
+        return {"tabs": tabs}
+
+    def _tabs_changed(self) -> None:
+        self._emit("onTabs", self._tabs_payload())
+
+    def _tab_view(self) -> dict:
+        """Everything the page needs to put the tab on screen back as it was left."""
+        tab = self._active_tab
+        result = self._scan_result
+        if tab is None:
+            return {"opened": True, "path": "", "state": None, "video": None, **self._tabs_payload()}
+        name = tab.filename or with_extension(DEFAULT_FILENAME, self._format)
+        return {
+            "opened": True,
+            "path": str(tab.path),
+            "state": tab.state,
+            "video": self._scan_payload(result) if result is not None else None,
+            "selection": self._selection_answer() if result is not None and self._selected else None,
+            "filename": with_extension(name, self._format),
+            "format": self._format,
+            "pack": _clock(self._pack_seconds) if self._pack_seconds is not None else "",
+            **self._tabs_payload(),
+        }
+
+    def open_tab(self, video: str, current_filename: str = "") -> dict:
+        """Shows one scanned video's tab, as it was left.
+
+        `current_filename` is what the file name box holds now, kept with
+        the tab being left so a name typed there is still there on return.
+        """
+        with self._tabs_lock:
+            self._adopt()
+            tab = self._tab_for(Path(video))
+            if tab is None:
+                return {"opened": False, **self._tabs_payload()}
+            if tab is not self._active_tab:
+                if self._active_tab is not None:
+                    self._stash(self._active_tab, current_filename)
+                self._active_tab = tab
+                self._unstash(tab)
+            tab.fresh = False
+            return self._tab_view()
+
+    def close_tab(self, video: str, current_filename: str = "") -> dict:
+        """Closes a video's tab, and takes its scan out of the queue if it is in it.
+
+        An export already queued from it still runs: it was handed its scan
+        when it was queued, and the footage stays open until it is done.
+        """
+        # Asked before the tabs are locked: a scan finishing while the
+        # dialog is open would otherwise hold up the queue until it closed.
+        tab = self._tab_for(Path(video))
+        queued = self._queue.find(tab.job) if tab is not None and tab.job is not None else None
+        if queued is not None and self.window is not None:
+            if not self.window.create_confirmation_dialog(
+                f"Stop scanning {tab.path.name}?",
+                f"Its scan comes out of the queue"
+                f"{' and stops' if queued.running else ''}, and its tab closes. "
+                f"A scan already finished and kept is not deleted.",
+            ):
+                return {"closed": False, **self._tabs_payload()}
+        with self._tabs_lock:
+            self._adopt()
+            tab = self._tab_for(Path(video))
+            if tab is None:
+                return {"closed": False, **self._tabs_payload()}
+            queued = self._queue.find(tab.job) if tab.job is not None else None
+            position = self._tabs.index(tab)
+            self._tabs.remove(tab)
+            old = self._result_of(tab)
+            if tab is self._active_tab:
+                # The tab beside it, as closing a tab anywhere else does.
+                beside = self._tabs[min(position, len(self._tabs) - 1)] if self._tabs else None
+                self._active_tab = beside
+                self._unstash(beside)
+                if beside is not None:
+                    beside.fresh = False
+            tab.saved = None
+            self._release(old)
+            if queued is not None:
+                stopped = self._queue.cancel(queued.id)
+                if stopped is not None and not stopped.running:
+                    self._dropped(stopped)
+            return {"closed": True, **self._tab_view()}
+
+    def _scan_ended(self, tab: _VideoTab) -> None:
+        """A tab's scan that will not arrive: cancelled, failed or dropped.
+
+        A tab that had cards keeps them. One that never had any goes, since
+        a tab with nothing in it is a tab with nothing to do.
+        """
+        moved = False
+        with self._tabs_lock:
+            tab.job = None
+            if tab not in self._tabs:
+                return
+            if self._result_of(tab) is not None:
+                tab.state = "ready"
+            else:
+                position = self._tabs.index(tab)
+                self._tabs.remove(tab)
+                if tab is self._active_tab:
+                    beside = self._tabs[min(position, len(self._tabs) - 1)] if self._tabs else None
+                    self._active_tab = beside
+                    self._unstash(beside)
+                    moved = beside is not None
+            view = self._tab_view() if moved else None
+        if view is not None:
+            # The tab on screen went, so the page shows the one beside it.
+            self._emit("onTabOpened", view)
+        self._tabs_changed()
 
     # -------------------------------------------------------- what to draw
 
@@ -576,24 +864,88 @@ class Bridge:
         refused = self._queued_already(key, "That scan")
         if refused is not None:
             return refused
-        self._scan_settings = settings
-        self._start(
-            self._scan_worker,
-            path,
-            settings,
-            kind="scan",
-            title="Scan",
-            detail=path.name,
-            status=f"Scanning {path.name}…",
-            key=key,
-        )
-        return {"started": True, **self._queue_payload()}
+        # Asked before the tabs are locked, as closing a tab is.
+        tab = self._tab_for(path)
+        pending = tab is not None and tab.job is not None and self._queue.find(tab.job) is not None
+        if tab is not None and not pending and self._left_work_on(tab) and self.window is not None:
+            if not self.window.create_confirmation_dialog(
+                f"Scan {path.name} again?",
+                "The new scan replaces its tab when it is done. The people "
+                "chosen there and any edits to their cut list are cleared.",
+            ):
+                return {"started": False, "reason": None, **self._queue_payload()}
+        with self._tabs_lock:
+            self._adopt()
+            tab = self._tab_for(path)
+            if tab is not None and tab.job is not None and self._queue.find(tab.job) is not None:
+                # One tab per video, and one scan on its way to it: two
+                # would arrive one after the other, the second undoing what
+                # was chosen on the first.
+                return {
+                    "started": False,
+                    "reason": f"{path.name} is already being scanned.",
+                    **self._queue_payload(),
+                }
+            # The settings are the scan's own, handed to its worker. They are
+            # not the tab on screen's until its scan arrives: an edit made
+            # there meanwhile is written under the settings its cards came from.
+            job = self._start(
+                self._scan_worker,
+                path,
+                settings,
+                kind="scan",
+                title="Scan",
+                detail=path.name,
+                status=f"Scanning {path.name}…",
+                key=key,
+            )
+            if tab is None:
+                tab = _VideoTab(path=path)
+                self._tabs.append(tab)
+                if self._active_tab is None:
+                    # The first video scanned is the one on screen, as it
+                    # always was. Later ones wait in their tabs until opened.
+                    self._active_tab = tab
+                    self._unstash(None)
+            if job is not None and job.state == "waiting":
+                tab.state = "waiting"
+            tab.job = job.id if job is not None else None
+        self._tabs_changed()
+        return {"started": True, **self._queue_payload(), **self._tabs_payload()}
+
+    def _left_work_on(self, tab: _VideoTab) -> bool:
+        """Whether a tab has people chosen or cuts edited, which a new scan clears."""
+        if tab is self._active_tab:
+            selected, edited = self._selected, self._cuts_view == "video" and any(
+                cut.changed or cut.dropped for cut in self._cuts
+            )
+        else:
+            saved = tab.saved or {}
+            selected = saved.get("_selected", [])
+            edited = any(cut.changed or cut.dropped for cut in saved.get("_cuts", []))
+        return bool(selected) or edited
 
     def _scan_worker(self, video_path: Path, settings: ScanSettings) -> None:
         """Runs on a worker thread. Only reports; never touches the DOM."""
 
+        with self._tabs_lock:
+            self._adopt()
+            tab = self._tab_for(video_path)
+            if tab is None:
+                tab = _VideoTab(path=video_path)
+                self._tabs.append(tab)
+                if self._active_tab is None:
+                    self._active_tab = tab
+                    self._unstash(None)
+            tab.state = "scanning"
+        self._tabs_changed()
+
         def report(fraction: float, timestamp: float) -> None:
-            self._emit("onScanProgress", {"fraction": fraction, "timestamp": timestamp})
+            # The video too, so its tab can show how far it has got.
+            self._emit(
+                "onScanProgress",
+                {"fraction": fraction, "timestamp": timestamp, "video": str(video_path)},
+            )
 
         def downloading(description: str, fraction: float, done: int, total: int) -> None:
             self._emit(
@@ -610,28 +962,75 @@ class Bridge:
                 on_download=downloading,
             )
         except Cancelled:
+            self._scan_ended(tab)
             self._emit("onScanCancelled")
             return
         except Exception as error:
+            self._scan_ended(tab)
             self._emit("onFailed", {"title": "Scan failed", "detail": str(error)})
             return
 
-        replaced = self._scan_result
-        self._scan_result = result
-        # The settings this scan ran under, which `start_scan` recorded when
-        # it was queued: said again here because another scan can have been
-        # queued since, and an edit is written back to the entry these key.
-        self._scan_settings = settings
-        # An export queued against the scan this one replaces is still going
-        # to cut that footage, so the handle is let go of only when no job
-        # needs it any more.
+        with self._tabs_lock:
+            tab.job = None
+            if tab not in self._tabs:
+                # Closed while it was being scanned. The scan is kept on
+                # disk as every scan is; the window has no tab to put it in.
+                self._release(result)
+                return
+            tab.state = "ready"
+            if tab is not self._active_tab:
+                self._fill_tab_behind(tab, result, settings)
+                payload = None
+            else:
+                replaced = self._scan_result
+                self._scan_result = result
+                # The settings this scan ran under. An edit is written back
+                # to the kept scan these key, so they have to be the ones
+                # its cards came from.
+                self._scan_settings = settings
+                # An export queued against the scan this one replaces is
+                # still going to cut that footage, so the handle is let go
+                # of only when no job needs it any more.
+                self._release(replaced)
+                self._selected = []
+                if self._cuts_view == "video":
+                    self._rebuild_cuts()
+                self._format = export_format_for(result.video_path)
+                # The last suggestion is deliberately kept. Forgetting it
+                # made the file name already in the box look typed by hand,
+                # so it survived and a reel of this video was saved under
+                # the previous one's name.
+                payload = {**self._scan_payload(result), "format": self._format}
+        if payload is None:
+            people = len(result.people)
+            self._emit(
+                "onStatus",
+                {
+                    "text": f"{video_path.name} is scanned: {people} "
+                    f"{'person' if people == 1 else 'people'}. Its tab is ready."
+                },
+            )
+        else:
+            self._emit("onScanned", payload)
+        self._tabs_changed()
+
+    def _fill_tab_behind(self, tab: _VideoTab, result: ScanResult, settings: ScanSettings) -> None:
+        """Puts a finished scan in a tab that is not on screen, and marks it new.
+
+        Nothing on screen changes: the scan waits, with a dot on its tab,
+        for whoever is busy with another video to open it.
+        """
+        replaced = self._result_of(tab)
+        tab.saved = {
+            "_scan_result": result,
+            "_scan_settings": settings,
+            "_selected": [],
+            "_suggested_filename": "",
+            "_format": export_format_for(result.video_path),
+        }
+        tab.filename = ""
+        tab.fresh = True
         self._release(replaced)
-        self._selected = []
-        self._format = export_format_for(result.video_path)
-        # The last suggestion is deliberately kept. Forgetting it made the
-        # file name already in the box look typed by hand, so it survived
-        # and a reel of this video was saved under the previous one's name.
-        self._emit("onScanned", {**self._scan_payload(result), "format": self._format})
 
     # ------------------------------------------------------- suggestions
 
@@ -660,7 +1059,10 @@ class Bridge:
         rule used everywhere else. A card someone said "not them" to keeps
         quiet about that name for the rest of the session.
         """
-        floor = get_mode(self._mode).grouping.similarity_threshold
+        # The mode the cards were made in, which need not be the one the
+        # window is set to now: one tab can be animation and the next not.
+        mode = self._scan_settings.mode if self._scan_settings is not None else self._mode
+        floor = get_mode(mode).grouping.similarity_threshold
         try:
             found = library.suggest([person.group for person in result.people], floor)
         except Exception:
@@ -676,7 +1078,7 @@ class Bridge:
 
     def decline_suggestion(self, index: int, name: str) -> dict:
         """Says a suggested name is wrong for one card in the video view."""
-        if self._busy() or self._scan_result is None:
+        if self._scan_result is None or self._busy_with(self._scan_result.video_path):
             return {"applied": False}
         person = next((p for p in self._scan_result.people if p.index == int(index)), None)
         if person is None:
@@ -866,6 +1268,14 @@ class Bridge:
             chosen = {p.index for p in self._selected}
             self._scan_result = renamed(self._scan_result)
             self._selected = [p for p in self._scan_result.people if p.index in chosen]
+        # The tabs not on screen, renamed too: their kept scans were.
+        for tab in self._tabs:
+            saved = tab.saved
+            if tab is self._active_tab or not saved or saved.get("_scan_result") is None:
+                continue
+            chosen = {p.index for p in saved.get("_selected", [])}
+            saved["_scan_result"] = renamed(saved["_scan_result"])
+            saved["_selected"] = [p for p in saved["_scan_result"].people if p.index in chosen]
         if self._folder is not None:
             self._folder = dataclasses.replace(
                 self._folder, videos=[renamed(result) for result in self._folder.videos]
@@ -931,6 +1341,19 @@ class Bridge:
         # starts from the plan rather than carrying the last one's
         # dropped rows onto cuts that have nothing to do with them.
         self._set_plan(cuts.cuts_from_plans([(0, segments)]))
+        return {
+            **self._selection_answer(),
+            "filename": self._suggest_filename(self._selected, current_filename),
+        }
+
+    def _selection_answer(self) -> dict:
+        """The rail for whoever is chosen, from the cut list as it stands.
+
+        What choosing a card answers, and what opening a tab answers for the
+        people already chosen there: the list is described as it was left,
+        edits and all, rather than planned again.
+        """
+        assert self._scan_result is not None
         planned = len(cuts.kept(self._cuts))
         reel_seconds = cuts.reel_seconds(self._cuts)
         detections = sum(chosen.detection_count for chosen in self._selected)
@@ -953,7 +1376,6 @@ class Bridge:
             "onScreen": _clock(detections * self._scan_result.sample_interval),
             "detections": detections,
             "name": self._selection_name(),
-            "filename": self._suggest_filename(self._selected, current_filename),
             "summary": (
                 f"{self._selection_name()} selected - "
                 f"{planned} cuts, about {_clock(reel_seconds)} of footage"
@@ -1095,8 +1517,15 @@ class Bridge:
         across two cards, or keeps a logo as a person. This is the recourse
         that used to mean re-tuning thresholds and rescanning.
         """
-        if self._busy() or self._scan_result is None:
-            return {"applied": False, "reason": "Not while a job is running."}
+        if self._scan_result is None:
+            return {"applied": False, "reason": "Scan a video first."}
+        # Only a job on this video stands in the way (#71): the tab beside
+        # it can be scanning or exporting while this one is corrected.
+        if self._busy_with(self._scan_result.video_path):
+            return {
+                "applied": False,
+                "reason": f"Not while {self._scan_result.video_path.name} is in the queue.",
+            }
         if not self._selected:
             return {"applied": False, "reason": "Choose a person first."}
 
@@ -1134,7 +1563,7 @@ class Bridge:
 
     def tracks_of(self, index: int) -> dict:
         """The tracks in one card, as pictures, for choosing a split point."""
-        if self._busy() or self._scan_result is None:
+        if self._scan_result is None or self._busy_with(self._scan_result.video_path):
             return {"tracks": []}
 
         person = next(
@@ -1447,14 +1876,23 @@ class Bridge:
         Keyed by the videos it would read, so clicking through four cards
         of the same set queues one read rather than four.
         """
+        # The scans themselves, not their positions: by the time the job
+        # runs another tab can be on screen, and position 0 is its video.
+        results = [result for result in map(self._scan_for, videos) if result is not None]
+        if not results:
+            return
         self._start(
             self._shots_worker,
-            list(videos),
+            results,
             kind="shots",
             title="Find the camera cuts",
-            detail=", ".join(self._video_name(video) for video in videos),
+            detail=", ".join(result.video_path.name for result in results),
             status="Finding where the camera cuts…",
-            key=("shots", self._cuts_view, tuple(videos)),
+            needs=tuple(results),
+            key=(
+                "shots",
+                tuple((str(result.video_path), result.sample_interval) for result in results),
+            ),
         )
 
     def _shots_for(self, result: ScanResult) -> list | None:
@@ -1463,7 +1901,7 @@ class Bridge:
             found = self._shots_found.get((str(result.video_path), result.sample_interval))
         return found
 
-    def _shots_worker(self, videos: list[int]) -> None:
+    def _shots_worker(self, videos: list[ScanResult]) -> None:
         """Finds the shots a pack needs, then shows the pack.
 
         Also what the longest-pack figure needs, when no length has been
@@ -1472,10 +1910,7 @@ class Bridge:
         """
         self._stopped_looking = False
         try:
-            for position, video in enumerate(videos):
-                result = self._scan_for(video)
-                if result is None:
-                    continue
+            for position, result in enumerate(videos):
                 self._emit(
                     "onStatus",
                     {
@@ -1496,19 +1931,26 @@ class Bridge:
                 )
         except Cancelled:
             # No pack, rather than a pack of the videos that were done.
-            self._pack_seconds = None
-            self._stopped_looking = True
-            self._cuts = self._packed(self._plan)
+            if self._pack_missing:
+                self._pack_seconds = None
+                self._stopped_looking = True
+                self._cuts = self._packed(self._plan)
             self._emit("onPackReady", {**self._cut_payload(), "cancelled": True})
             return
         except Exception as error:
-            self._pack_seconds = None
-            self._stopped_looking = True
-            self._cuts = self._packed(self._plan)
+            if self._pack_missing:
+                self._pack_seconds = None
+                self._stopped_looking = True
+                self._cuts = self._packed(self._plan)
             self._emit("onPackReady", self._cut_payload())
             self._emit("onFailed", {"title": "Could not find the camera cuts", "detail": str(error)})
             return
-        self._cuts = self._packed(self._plan)
+        # Only a list still waiting is packed again. Another tab can be on
+        # screen by now, and one that was not waiting has a pack, or edits,
+        # that a fresh choice would throw away; the tab this read was for
+        # is packed when it is opened again (`_unstash`).
+        if self._pack_missing:
+            self._cuts = self._packed(self._plan)
         self._emit("onPackReady", self._cut_payload())
 
     def _faces_by_video(self) -> tuple[dict, dict]:
@@ -1694,16 +2136,20 @@ class Bridge:
             segments,
             pack,
             self._shots_for(result) if pack else None,
-            **self._about_export(output, pack, needs=(result,)),
+            **self._about_export(output, pack, needs=(result,), source=result.video_path.name),
         )
         return {"started": True, **self._queue_payload()}
 
-    def _about_export(self, output: Path, pack: bool, needs) -> dict:
-        """How the queue draws an export, and what it has to keep open for it."""
+    def _about_export(self, output: Path, pack: bool, needs, source: str = "") -> dict:
+        """How the queue draws an export, and what it has to keep open for it.
+
+        `source` names the video it cuts, where there is one: with a tab per
+        video, three reels queued can be of three different videos.
+        """
         return {
             "kind": "export",
             "title": "Export scene pack" if pack else "Export reel",
-            "detail": output.name,
+            "detail": f"{output.name}, from {source}" if source else output.name,
             "status": f"Exporting {output.name}…",
             "needs": needs,
             # Also what `_writes_to` asks about: one file, one job.
@@ -2669,6 +3115,10 @@ class Bridge:
         """A job that left the queue without running: let go of its footage."""
         for owned in job.needs:
             self._release(owned)
+        # A scan taken out of the queue is a tab that will not be filled.
+        tab = next((tab for tab in self._tabs if tab.job == job.id), None)
+        if tab is not None:
+            self._scan_ended(tab)
 
     def shutdown(self) -> dict:
         # Whatever is running, and anything a worker between checkpoints is
@@ -2678,6 +3128,9 @@ class Bridge:
             self._dropped(job)
         if self._scan_result is not None:
             self._scan_result.close()
+        for tab in self._tabs:
+            if tab is not self._active_tab and self._result_of(tab) is not None:
+                self._result_of(tab).close()
         if self._folder is not None:
             self._folder.close()
         return {"ok": True}

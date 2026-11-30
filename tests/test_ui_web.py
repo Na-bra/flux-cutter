@@ -846,15 +846,39 @@ def test_an_impossible_edit_says_why_and_changes_nothing(bridge):
     assert len(bridge._scan_result.people) == before
 
 
-def test_the_gallery_refuses_edits_while_a_job_runs(bridge):
-    bridge._scan_result = make_scan_result()
+def test_the_gallery_refuses_edits_while_a_job_on_its_video_runs(bridge):
+    result = make_scan_result()
+    bridge._scan_result = result
     bridge.select_person(0, "")
     bridge.select_person(1, "")
-    HeldJob(bridge)
+    HeldJob(bridge, needs=(result,))
 
     answer = bridge.edit_people("merge")
 
     assert answer["applied"] is False
+    assert "documentary.mp4" in answer["reason"]
+
+
+def test_a_job_on_another_video_does_not_hold_up_an_edit(bridge, monkeypatch):
+    """#71: one tab can be corrected while another video is exported."""
+    monkeypatch.setattr(web, "apply_edit", lambda result, *a, **k: result)
+    bridge._scan_result = make_scan_result()
+    bridge.select_person(0, "")
+    bridge.select_person(1, "")
+    HeldJob(bridge, needs=(make_scan_result("/videos/other.mp4"),))
+
+    assert bridge.edit_people("merge")["applied"] is True
+
+
+def test_a_scan_of_a_folder_holds_up_every_edit(bridge):
+    """A folder can hold this very video, and its scan writes the kept scan
+    a correction here writes too."""
+    bridge._scan_result = make_scan_result()
+    bridge.select_person(0, "")
+    bridge.select_person(1, "")
+    HeldJob(bridge, kind="scan", title="Scan folder", detail="season-1")
+
+    assert bridge.edit_people("merge")["applied"] is False
 
 
 # ------------------------------------------------------- starting an export
@@ -1046,8 +1070,11 @@ def test_pressing_scan_builds_settings_the_worker_accepts(bridge, tmp_path, monk
     assert path == video
     assert settings.sample_interval == 0.25
     assert settings.mode == "live"
-    # Kept, because an edit is written back to the cache entry these key.
-    assert bridge._scan_settings is settings
+    # Not the window's until the scan arrives: the tab on screen keeps the
+    # settings its own cards came from, since an edit is written back to
+    # the kept scan they key (#71).
+    assert bridge._scan_settings is None
+    assert [tab["name"] for tab in answer["tabs"]] == ["episode.mp4"]
 
 
 def test_a_scan_remembers_the_mode_it_was_given(bridge, tmp_path, monkeypatch):
@@ -1209,10 +1236,11 @@ def test_the_split_picker_offers_nothing_for_a_card_that_is_not_there(bridge):
 
 
 def test_the_split_picker_is_quiet_while_a_job_runs(bridge):
-    """A split is an edit, and edits wait for the queue to empty, so there
-    is nothing to pick from."""
-    bridge._scan_result = make_scan_result()
-    HeldJob(bridge)
+    """A split is an edit, and edits wait for the jobs on their video, so
+    there is nothing to pick from."""
+    result = make_scan_result()
+    bridge._scan_result = result
+    HeldJob(bridge, needs=(result,))
 
     assert bridge.tracks_of(0) == {"tracks": []}
 
@@ -1340,10 +1368,11 @@ def test_three_exports_run_one_after_another_and_each_writes_its_file(
     # Queued, not run: the first still has the queue, and nothing else has
     # opened the footage.
     listed = bridge._queue_payload()
+    # Each names the video it cuts as well as the file it writes (#71).
     assert [job["detail"] for job in listed["queue"]] == [
-        "first.mp4",
-        "second.mp4",
-        "third.mp4",
+        "first.mp4, from episode.mp4",
+        "second.mp4, from episode.mp4",
+        "third.mp4, from episode.mp4",
     ]
     assert listed["waiting"] == 2
     assert encode.written == []
@@ -1404,7 +1433,7 @@ def test_an_export_taken_out_of_the_queue_never_runs(bridge, monkeypatch, tmp_pa
     assert bridge._queue.wait(5)
 
     assert answer["removed"] is True
-    assert [job["detail"] for job in answer["queue"]] == ["first.mp4"]
+    assert [job["detail"] for job in answer["queue"]] == ["first.mp4, from episode.mp4"]
     assert encode.written == ["first.mp4"]
     assert not (tmp_path / "second.mp4").exists()
 
@@ -1445,9 +1474,9 @@ def test_a_waiting_job_moved_up_runs_sooner(bridge, monkeypatch, tmp_path):
 
     assert moved["moved"] is True
     assert [job["detail"] for job in moved["queue"]] == [
-        "first.mp4",
-        "third.mp4",
-        "second.mp4",
+        "first.mp4, from episode.mp4",
+        "third.mp4, from episode.mp4",
+        "second.mp4, from episode.mp4",
     ]
     assert encode.written == ["first.mp4", "third.mp4", "second.mp4"]
 
@@ -1506,18 +1535,36 @@ def test_the_same_scan_is_not_queued_twice(bridge, monkeypatch, tmp_path):
     assert [job["detail"] for job in again["queue"]].count("clip.mp4") == 1
 
 
-def test_the_same_video_scanned_differently_is_a_different_job(
+def test_a_video_already_on_its_way_to_a_tab_is_not_scanned_twice(
     bridge, monkeypatch, tmp_path
 ):
-    """Refused while that very read is queued, not forever: a scan at
-    another sampling interval is a different scan and finds different
-    people."""
-    monkeypatch.setattr(web, "scan", lambda *a, **k: make_scan_result())
+    """One tab per video (#71), so a second scan of it queued behind the
+    first would only undo the first when it arrived. Said, rather than
+    queued."""
     monkeypatch.setattr(bridge, "_start_preview", lambda: None)
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"not really a video")
     HeldJob(bridge)
     assert bridge.start_scan(str(video), "live", 0.5)["started"] is True
+
+    again = bridge.start_scan(str(video), "live", 1.0)
+
+    assert again["started"] is False
+    assert "clip.mp4 is already being scanned" in again["reason"]
+
+
+def test_a_video_scanned_again_at_another_interval_is_queued_once_its_first_is_done(
+    bridge, monkeypatch, tmp_path
+):
+    """Not forever: a scan at another interval finds different people, and
+    replaces its tab when it arrives."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"not really a video")
+    monkeypatch.setattr(web, "scan", lambda *a, **k: make_scan_result(str(video)))
+    HeldJob(bridge)
+    bridge.start_scan(str(video), "live", 0.5)
+    bridge._scan_worker(video, ScanSettings())
+    bridge._tab_for(video).job = None
 
     assert bridge.start_scan(str(video), "live", 1.0)["started"] is True
 
@@ -1556,9 +1603,10 @@ def test_the_page_draws_the_queue_and_can_act_on_every_row():
 def test_the_footage_a_queued_export_will_cut_is_not_closed_under_it(
     bridge, monkeypatch, tmp_path
 ):
-    """A new scan replaces the one on screen and used to close its footage
-    there and then. With a queue that footage can still be what a queued
-    export is going to cut, so the close waits for the last job needing it."""
+    """Closing a video's tab lets go of its footage, as a new scan replacing
+    it once did there and then. With a queue that footage can still be what
+    a queued export is going to cut, so the close waits for the last job
+    needing it."""
     source = ClosingSource()
     first = make_scan_result(source=source)
     encode = FakeEncode(hold="out.mp4")
@@ -1571,8 +1619,11 @@ def test_the_footage_a_queued_export_will_cut_is_not_closed_under_it(
     bridge.start_export(str(tmp_path), "out.mp4", "libx264", "Standard")
     assert encode.running.wait(5)
 
-    # A scan of another video finishes while the export is still running.
+    # A scan of another video finishes while the export is still running,
+    # and the first video's tab is closed.
     bridge._scan_worker(Path("/videos/next.mp4"), ScanSettings())
+    assert source.closed == 0, "a scan arriving in another tab closed this one"
+    bridge.close_tab("/videos/documentary.mp4")
 
     assert bridge._scan_result is not first
     assert source.closed == 0, "the footage the queued export cuts was closed"
@@ -1844,8 +1895,14 @@ def test_scanning_another_video_does_not_keep_the_last_video_s_file_name(bridge,
 
     monkeypatch.setattr(web, "scan", lambda *a, **k: make_scan_result("/videos/second.mp4"))
     bridge._scan_worker(Path("/videos/second.mp4"), ScanSettings())
+    # The second video's own tab, opened with the first one's name still in
+    # the box: it is a suggestion, so it does not follow it there.
+    opened = bridge.open_tab("/videos/second.mp4", box)
 
-    assert bridge.select_person(0, box)["filename"] == "second-person-1.mp4"
+    assert opened["filename"] == "reel.mp4"
+    assert bridge.select_person(0, opened["filename"])["filename"] == "second-person-1.mp4"
+    # And back on the first, the name it was left with.
+    assert bridge.open_tab("/videos/first.mp4", "second-person-1.mp4")["filename"] == box
 
 
 def test_a_folder_after_a_video_does_not_keep_the_video_s_file_name(bridge, monkeypatch, tmp_path):
@@ -3376,3 +3433,317 @@ def test_the_length_a_pack_says_allows_for_what_the_exact_cuts_add(bridge, monke
     gain = -scenepack.edge_loss_at(0.5)
     assert gain == pytest.approx(0.92 * 0.5 - scenepack.EDGE_LOSS_SECONDS)
     assert packed["pack"]["about"] == web._clock(planned + packed["kept"] * gain)
+
+
+# ------------------------------------------------------- one tab per video
+
+
+def scanned(bridge, monkeypatch, *paths):
+    """Scans each video in turn, as the queue would, one after another."""
+    for path in paths:
+        monkeypatch.setattr(web, "scan", lambda *a, _path=path, **k: make_scan_result(_path))
+        bridge._scan_worker(Path(path), ScanSettings())
+
+
+@pytest.fixture
+def tabbed(bridge, monkeypatch):
+    """Two videos scanned in the video view, the first on screen."""
+    monkeypatch.setattr(bridge, "_start_preview", lambda: None)
+    scanned(bridge, monkeypatch, "/videos/ep1.mp4", "/videos/ep2.mp4")
+    return bridge
+
+
+def test_a_second_video_scanned_gets_a_tab_and_leaves_the_first_on_screen(bridge, monkeypatch):
+    """#71: scanning another video used to take the first one's cards away."""
+    monkeypatch.setattr(bridge, "_start_preview", lambda: None)
+    scanned(bridge, monkeypatch, "/videos/ep1.mp4")
+    first = bridge._scan_result
+    bridge.select_person(1, "")
+
+    scanned(bridge, monkeypatch, "/videos/ep2.mp4")
+
+    assert bridge._scan_result is first
+    assert [chosen.index for chosen in bridge._selected] == [1]
+    tabs = bridge._tabs_payload()["tabs"]
+    assert [(t["name"], t["active"], t["fresh"], t["people"], t["state"]) for t in tabs] == [
+        ("ep1.mp4", True, False, 3, "ready"),
+        ("ep2.mp4", False, True, 3, "ready"),
+    ]
+    # The page heard about the second as a tab and a line of status, not as
+    # cards to draw over the first's.
+    assert sum(call.startswith("onScanned(") for call in bridge.window.calls) == 1
+    assert "ep2.mp4 is scanned: 3 people. Its tab is ready." in bridge.window.calls[-2]
+
+
+def test_a_tab_comes_back_as_it_was_left(tabbed):
+    tabbed.select_person(0, "")
+    tabbed.edit_cut(0, "end+", "second")
+    tabbed.set_export_format("mkv", "ep1-person-1.mp4")
+
+    opened = tabbed.open_tab("/videos/ep2.mp4", "my name.mkv")
+
+    assert opened["video"]["videoName"] == "ep2.mp4"
+    assert opened["selection"] is None and tabbed._selected == []
+    assert opened["format"] == "mp4"
+    assert opened["filename"] == "reel.mp4"
+    # Opening it is looking at it: the dot goes.
+    assert [t["fresh"] for t in opened["tabs"]] == [False, False]
+    tabbed.select_person(2, opened["filename"])
+
+    back = tabbed.open_tab("/videos/ep1.mp4", "ep2-person-3.mp4")
+
+    assert back["selection"]["indexes"] == [0]
+    assert back["filename"] == "my name.mkv"
+    assert back["format"] == "mkv"
+    assert tabbed.cut_list()["edited"] is True, "the cut list was planned again"
+    again = tabbed.open_tab("/videos/ep2.mp4", back["filename"])
+    assert again["selection"]["indexes"] == [2]
+    assert again["filename"] == "ep2-person-3.mp4"
+
+
+def test_each_tab_keeps_its_own_scene_pack_length(tabbed):
+    """A tab opened for the first time takes the length in use, as a new
+    scan always did; after that each has its own."""
+    tabbed.set_scene_pack("0:30")
+
+    assert tabbed.open_tab("/videos/ep2.mp4")["pack"] == "0:30"
+    tabbed.set_scene_pack("")
+    assert tabbed.open_tab("/videos/ep1.mp4")["pack"] == "0:30"
+    assert tabbed.open_tab("/videos/ep2.mp4")["pack"] == ""
+
+
+def test_an_export_from_one_tab_cuts_that_tab_s_video(tabbed, monkeypatch, tmp_path):
+    encode = FakeEncode()
+    monkeypatch.setattr(tabbed, "_ensure_source_available", lambda: True)
+    monkeypatch.setattr(web, "export", encode)
+    tabbed.open_tab("/videos/ep2.mp4")
+    tabbed.select_person(0, "")
+
+    answer = tabbed.start_export(str(tmp_path), "out.mp4", "libx264", "Standard")
+    tabbed.open_tab("/videos/ep1.mp4")
+    assert tabbed._queue.wait(5)
+
+    assert answer["queue"][0]["detail"] == "out.mp4, from ep2.mp4"
+    assert encode.written == ["out.mp4"]
+
+
+def test_closing_the_tab_on_screen_shows_the_one_beside_it(tabbed):
+    closed = tabbed.close_tab("/videos/ep1.mp4")
+
+    assert closed["closed"] is True
+    assert closed["path"] == "/videos/ep2.mp4"
+    assert closed["video"]["videoName"] == "ep2.mp4"
+    assert tabbed._scan_result.video_path == Path("/videos/ep2.mp4")
+    assert [t["name"] for t in closed["tabs"]] == ["ep2.mp4"]
+
+
+def test_closing_a_tab_behind_leaves_the_screen_alone(tabbed):
+    tabbed.select_person(1, "")
+
+    closed = tabbed.close_tab("/videos/ep2.mp4")
+
+    assert closed["path"] == "/videos/ep1.mp4"
+    assert [chosen.index for chosen in tabbed._selected] == [1]
+    assert [t["name"] for t in closed["tabs"]] == ["ep1.mp4"]
+
+
+def test_closing_the_last_tab_empties_the_video_view(bridge, monkeypatch):
+    monkeypatch.setattr(bridge, "_start_preview", lambda: None)
+    scanned(bridge, monkeypatch, "/videos/ep1.mp4")
+    bridge.select_person(0, "")
+
+    closed = bridge.close_tab("/videos/ep1.mp4")
+
+    assert closed["closed"] is True and closed["video"] is None
+    assert bridge._scan_result is None and bridge._selected == []
+    assert bridge.start_export("/tmp", "reel.mp4", "libx264", "High")["started"] is False
+
+
+def test_a_tab_whose_scan_is_queued_closes_only_when_you_say_so(bridge, tmp_path):
+    video = tmp_path / "ep3.mp4"
+    video.write_bytes(b"not really a video")
+    HeldJob(bridge)
+    bridge.start_scan(str(video), "live", 0.5)
+    bridge.window = FakeWindow(confirm=False)
+
+    kept = bridge.close_tab(str(video))
+
+    assert kept["closed"] is False
+    assert [job["detail"] for job in bridge._queue_payload()["queue"]] == ["reel.mp4", "ep3.mp4"]
+
+    bridge.window = FakeWindow(confirm=True)
+    closed = bridge.close_tab(str(video))
+
+    assert closed["closed"] is True and closed["tabs"] == []
+    assert [job["detail"] for job in bridge._queue_payload()["queue"]] == ["reel.mp4"]
+
+
+def test_a_scan_taken_out_of_the_queue_takes_its_empty_tab_with_it(tabbed, tmp_path):
+    video = tmp_path / "ep3.mp4"
+    video.write_bytes(b"not really a video")
+    HeldJob(tabbed)
+    tabbed.start_scan(str(video), "live", 0.5)
+    assert [t["state"] for t in tabbed._tabs_payload()["tabs"]] == ["ready", "ready", "waiting"]
+
+    tabbed.remove_job(tabbed._queue.waiting()[0].id)
+
+    assert [t["name"] for t in tabbed._tabs_payload()["tabs"]] == ["ep1.mp4", "ep2.mp4"]
+
+
+def test_a_cancelled_rescan_leaves_the_tab_its_cards(tabbed, monkeypatch):
+    def cancelled(*args, **kwargs):
+        raise web.Cancelled()
+
+    monkeypatch.setattr(web, "scan", cancelled)
+    tabbed._scan_worker(Path("/videos/ep2.mp4"), ScanSettings())
+
+    tabs = tabbed._tabs_payload()["tabs"]
+    assert [(t["name"], t["state"], t["people"]) for t in tabs] == [
+        ("ep1.mp4", "ready", 3),
+        ("ep2.mp4", "ready", 3),
+    ]
+
+
+def test_the_first_scan_cancelled_leaves_no_tab(bridge, monkeypatch):
+    def cancelled(*args, **kwargs):
+        raise web.Cancelled()
+
+    monkeypatch.setattr(web, "scan", cancelled)
+    bridge._scan_worker(Path("/videos/ep1.mp4"), ScanSettings())
+
+    assert bridge._tabs_payload()["tabs"] == []
+
+
+def test_scanning_a_tab_again_asks_first_if_work_was_left_on_it(tabbed, tmp_path, monkeypatch):
+    video = tmp_path / "ep1.mp4"
+    video.write_bytes(b"not really a video")
+    monkeypatch.setattr(web, "scan", lambda *a, **k: make_scan_result(str(video)))
+    tabbed._scan_worker(video, ScanSettings())
+    tabbed.open_tab(str(video))
+    tabbed.select_person(0, "")
+    tabbed.window = FakeWindow(confirm=False)
+
+    declined = tabbed.start_scan(str(video), "live", 1.0)
+
+    assert declined["started"] is False and declined["reason"] is None
+    assert [chosen.index for chosen in tabbed._selected] == [0]
+
+    tabbed.window = FakeWindow(confirm=True)
+    HeldJob(tabbed)
+    assert tabbed.start_scan(str(video), "live", 1.0)["started"] is True
+
+
+def test_a_rescan_arriving_replaces_its_tab_and_lets_go_of_the_old_footage(bridge, monkeypatch):
+    monkeypatch.setattr(bridge, "_start_preview", lambda: None)
+    source = ClosingSource()
+    monkeypatch.setattr(web, "scan", lambda *a, **k: make_scan_result(source=source))
+    bridge._scan_worker(Path("/videos/documentary.mp4"), ScanSettings())
+    scanned(bridge, monkeypatch, "/videos/other.mp4")
+    bridge.open_tab("/videos/other.mp4")
+
+    scanned(bridge, monkeypatch, "/videos/documentary.mp4")
+
+    assert source.closed == 1
+    assert [t["name"] for t in bridge._tabs_payload()["tabs"]] == ["documentary.mp4", "other.mp4"]
+
+
+def test_a_scan_queued_for_another_video_keeps_the_tab_on_screen_s_settings(
+    tabbed, tmp_path, monkeypatch
+):
+    """An edit is written back under the settings its cards came from, so
+    queueing a scan of something else must not swap them."""
+    settings = ScanSettings.for_mode("live", sample_interval=0.5)
+    tabbed._scan_settings = settings
+    video = tmp_path / "ep3.mp4"
+    video.write_bytes(b"not really a video")
+    HeldJob(tabbed)
+
+    tabbed.start_scan(str(video), "anime", 2.0)
+
+    assert tabbed._scan_settings is settings
+
+
+def test_a_name_from_one_tab_is_offered_in_the_next_when_it_is_opened(bridge, monkeypatch):
+    monkeypatch.setattr(bridge, "_start_preview", lambda: None)
+    vector = [1, 0, 0]
+    made = lambda path: ScanResult(  # noqa: E731
+        video_path=Path(path), video_duration=60.0, sample_interval=0.5,
+        people=[folder_person(0, vector)],
+    )
+    for path in ("/videos/s1e1.mp4", "/videos/s1e2.mp4"):
+        monkeypatch.setattr(web, "scan", lambda *a, _path=path, **k: made(_path))
+        bridge._scan_worker(Path(path), ScanSettings())
+    _library_knows("Jamie", vector)
+
+    opened = bridge.open_tab("/videos/s1e2.mp4")
+
+    assert opened["video"]["people"][0]["suggestion"] == "Jamie"
+
+
+def test_forgetting_a_name_takes_it_off_the_tabs_behind_too(tabbed, monkeypatch):
+    import dataclasses
+
+    monkeypatch.setattr(web.library, "forget", lambda *a, **k: None)
+    behind = tabbed._tab_for(Path("/videos/ep2.mp4")).saved["_scan_result"]
+    behind.people[0].group.name = "Jamie"
+    behind.people[0] = dataclasses.replace(behind.people[0], name="Jamie")
+
+    tabbed._rename_on_screen("Jamie", None)
+
+    assert tabbed.open_tab("/videos/ep2.mp4")["video"]["people"][0]["name"] is None
+
+
+def test_edits_wait_only_for_a_job_on_their_own_video(tabbed, monkeypatch, tmp_path):
+    """The point of #71's fourth decision: fixing one tab's cards while the
+    next video is scanned."""
+    monkeypatch.setattr(web, "apply_edit", lambda result, *a, **k: result)
+    video = tmp_path / "ep3.mp4"
+    video.write_bytes(b"not really a video")
+    HeldJob(tabbed)
+    tabbed.start_scan(str(video), "live", 0.5)
+    tabbed.select_person(0, "")
+
+    assert tabbed.edit_people("rename", [], "Jamie")["applied"] is True
+    assert tabbed._busy_with(Path("/videos/ep1.mp4")) is False
+    assert tabbed._busy_with(video) is True
+
+
+def test_a_cut_finder_queued_for_one_tab_reads_that_tab_s_video(tabbed, monkeypatch):
+    """Queued with the scans it reads, not their positions: position 0 is
+    whichever tab is on screen when it runs."""
+    started = []
+    monkeypatch.setattr(tabbed, "_start", lambda target, *args, **about: started.append((args, about)))
+
+    tabbed._look_for_shots([0])
+    tabbed.open_tab("/videos/ep2.mp4")
+
+    (results,), about = started[0]
+    assert [result.video_path.name for result in results] == ["ep1.mp4"]
+    assert about["key"] == ("shots", (("/videos/ep1.mp4", 0.5),))
+
+
+def test_the_page_draws_a_tab_for_each_video_once_there_are_two(tmp_path):
+    drawn = run_page(
+        """
+        state.view = "video";
+        window.onTabs({ tabs: [
+          { path: "/v/ep1.mp4", name: "ep1.mp4", state: "ready", people: 12, fresh: false, active: true },
+        ]});
+        const one = { hidden: drawn().tabs.hidden };
+        window.onTabs({ tabs: [
+          { path: "/v/ep1.mp4", name: "ep1.mp4", state: "ready", people: 12, fresh: false, active: true },
+          { path: "/v/ep2.mp4", name: "ep2.mp4", state: "ready", people: 1, fresh: true, active: false },
+          { path: "/v/ep3.mp4", name: "ep3.mp4", state: "waiting", people: null, fresh: false, active: false },
+        ]});
+        console.log(JSON.stringify({ one, hidden: drawn().tabs.hidden, html: drawn().tabs.innerHTML }));
+        """,
+        tmp_path,
+    )
+
+    assert drawn["one"]["hidden"] is True
+    assert drawn["hidden"] is False
+    html = drawn["html"]
+    assert html.count('class="close"') == 3
+    assert "12 people" in html and "1 person" in html and "waiting" in html
+    assert html.count('class="dot"') == 1
+    assert 'aria-current="true"' in html and html.count('aria-current="true"') == 1
