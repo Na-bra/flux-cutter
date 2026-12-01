@@ -5075,3 +5075,104 @@ recorded under conditions this Mac no longer reproduces -- plausibly live
 mode's Core ML embedder, whose vectors §47 notes are *not* bit-identical to
 the CPU's. Recorded here rather than tidied away.
 
+
+## 71. One tab per video in the video view (#71)
+
+Designed with the user before any code (29 November); the agreed design is in
+the issue. The problem: the bridge held one `_scan_result`, and
+`_scan_worker` replaced it, so a second queued scan took the first video's
+cards, selection and cut edits off the screen.
+
+### Stash and restore, not a rewrite
+
+The video view's state stays in the bridge's own attributes, for the tab on
+screen, so `select_person`, the cut list, the pack, `start_export` and every
+existing test read it exactly as before. A tab not on screen
+(`_VideoTab`) holds the same attributes in `saved`:
+
+- `_TAB_STATE`: the scan, its settings, the selection, the suggested file
+  name, the format and the pack length.
+- `_TAB_CUTS`: the cut list, the plan, the pack pieces and their waiting
+  flags, and `_frame_seconds` (keyed by cut position, which in the video
+  view is always 0, i.e. that tab's own video). Saved only while
+  `_cuts_view == "video"`: after a cast was chosen in a folder view, these
+  describe the cast's reel, and the tab's list is planned again from its
+  selection when opened.
+
+`open_tab` stashes the tab on screen (with the file-name box's text, which
+only the page knows) and unstashes the one asked for; `_tab_view` returns
+everything the page needs to redraw it, including the rail
+(`_selection_answer`, split out of `select_person` so a restored selection is
+described from the list as it was left rather than planned again).
+`_result_of(tab)` is the single way to ask for a tab's scan, live or saved.
+
+A tab opened for the first time inherits the pack length in use (a new scan
+always kept it); after that it keeps its own. A tab that was left waiting on
+shots (`_pack_missing`) has its pieces worked out again when opened, in case
+they were found meanwhile; a pack is chosen afresh only if a length is on,
+so edits to a plain list survive.
+
+### Where scans land
+
+`start_scan` makes the tab (state `waiting`, holding the job id), and only
+makes it the tab on screen if there is none. It no longer sets
+`_scan_settings`: those are the tab on screen's, and an edit there is
+written under the settings its cards came from. `_scan_worker` marks its tab
+`scanning`, reports progress with the video's path, and on arrival either
+replaces the live state (the tab on screen) or fills the tab behind
+(`_fill_tab_behind`, which sets `fresh` for the dot). A scan with no tab --
+`_scan_worker` called directly, as the tests do -- makes one. `_adopt()`
+gives a scan put on screen without a tab (the tests again) a tab of its own,
+first in the row.
+
+A scan that will not arrive (cancelled, failed, taken out of the queue via
+`_dropped`) goes through `_scan_ended`: a tab with cards keeps them, an empty
+one goes, and if it was on screen the page gets `onTabOpened` for the one
+beside it. A second scan of a video whose scan is still queued is refused,
+since it would only undo the first. Rescanning a tab with people chosen or
+cuts edited asks first (`_left_work_on`).
+
+### What else had to stop reading "the scan on screen"
+
+- `_release` now spares any tab's scan, not just the one showing.
+  Closing a tab releases its scan; a queued export still holds it via
+  `needs`.
+- The cut finder (`_look_for_shots`) is queued with the `ScanResult`s it
+  reads instead of positions, keyed by path and interval: position 0 is
+  whichever tab is on screen when it runs. When it finishes it repacks only
+  a list that is still waiting, so a tab opened meanwhile keeps its pack.
+- `_suggestions` uses the mode the cards were scanned in, not the window's
+  current mode: one tab can be animation and the next not.
+- `_rename_on_screen` (People panel rename and forget) renames the tabs
+  behind too.
+
+### Corrections wait for their own video only
+
+`edit_people`, `tracks_of` and `decline_suggestion` used `_busy()` (anything
+queued). They now use `_busy_with(video)`: a scan of that path, a cut finder
+over it, or a job that `needs` a scan of it. Any folder or videos scan counts,
+since it can be reading the same video and writing the same kept scan.
+Everything else that refused on `_busy()` still does (tuning, the library,
+the folder view's corrections, the set of videos).
+
+### The page
+
+`#tabs` above the gallery head, drawn by `drawTabs` from `onTabs`, and shown
+only in the video view with two or more tabs. Progress updates the one tab's
+count in place (`onScanProgress` carries `video`) rather than redrawing the
+row. `showTab` redraws cards, selection, rail, cut summary, pack box, file
+name and format from `_tab_view`. After queuing a scan of another video, the
+source box goes back to the tab on screen's path. The tab buttons are not in
+`LOCKED`: switching while jobs run is the point.
+
+### Memory
+
+Ten tabs mean ten scans in memory at once. Measured by reloading the five
+live-action suite videos' kept scans in one process and keeping each result:
++11, +14, +141, +157 and +175 MB cumulative RSS (test, test_2, test_3,
+test_4, test_5). Cost scales with faces on cards (test_3: 8,327 faces, about
+127 MB; its face crops and embeddings alone are 36 MB, the rest is the
+objects around them). No cap on tabs. A first attempt measured fresh scans
+instead, because no kept scans existed at those settings, and its RSS
+(+620 MB after one 1-minute video) was the models and decoding, not the
+tabs: measure tabs from kept scans.
