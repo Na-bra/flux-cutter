@@ -811,3 +811,12 @@ The next logical prototype milestones are:
 - ~~add more than one video to the window by picking files, from any folders, and add to or take from the set after it has been scanned~~
 
 This roadmap may evolve as the prototype proves which stages need refinement.
+
+## License
+
+FluxCutter's code is under the [MIT License](LICENSE).
+
+The face models it downloads on first use are not part of it: each keeps its
+authors' own license. In particular, InsightFace's models (the live-action
+face recogniser) are released for non-commercial research use only, so check
+their terms before using FluxCutter commercially.
