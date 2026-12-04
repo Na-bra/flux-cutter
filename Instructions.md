@@ -5176,3 +5176,45 @@ objects around them). No cap on tabs. A first attempt measured fresh scans
 instead, because no kept scans existed at those settings, and its RSS
 (+620 MB after one 1-minute video) was the models and decoding, not the
 tabs: measure tabs from kept scans.
+
+## 72. One Video view for one or more videos; the type asked at Scan (#73)
+
+Designed with the user before any code (4 December); the agreed design is in
+the issue.
+
+**Several videos, one tab each.** `choose_video` allows several files and
+returns `paths`. `start_scans(videos, mode, interval)` queues one scan per
+video through `_queue_scan` (the per-video half of what `start_scan` did; it
+expects the tabs locked), and `start_scan` is now `start_scans([video])`.
+Refusals are per video: a key already queued, or a tab whose scan is still
+on its way. If every video is refused, the refusals are the reason, and the
+single-video wording is kept so one video reads as it always did. If some
+are refused, they go in `note` and the rest are queued. The "scan again?"
+question is asked once, for every video with work left on it, before the
+tabs are locked. Each `_VideoTab` keeps `mode`, for the tab's tooltip.
+
+**The type.** The page no longer has `#mode`. Scan opens `<dialog
+id="askType">`, filled from `scan_types()`. That is asked fresh each time,
+because a model fetched by the last scan is no longer needed by this one.
+The answer is passed to `start_scans` or `start_folder_scan` as `mode`
+always was. `state.lastType` pre-selects the next answer. The dialog claims
+the arrow keys, since an unclaimed key makes macOS beep (§69). The Advanced
+panel draws its own `data-tuning` switch and calls `set_mode`, which
+already returned that mode's tuning, so `set_tuning` and `reset_tuning` are
+unchanged: they still act on `_mode`, the mode last set by a scan or the
+switch. The switch is a `.seg button`, so `LOCKED` disables it while a job
+runs, as the rest of Advanced is.
+
+**The Videos view is gone.** Removed: `_picked`, `_cast_source` (there is
+one source of a cast now), `choose_videos`, `_pick`, `remove_picked_video`,
+`_picked_payload`, `start_videos_scan`, `_videos_worker`, `_add_worker`, the
+`onVideosScanned` and `onVideosAdded` events, and in `app/ui/folder.py`
+`add_videos`, `without_video` and `merged_answers`, with their tests.
+`_scan_set` folded back into `_folder_worker`.
+
+**The join order lives in the folder view.** `move_folder_video(path,
+direction)` is `move_picked_video` over `self._folder.videos` instead of
+`_picked`, with the same `reordered` / `renumbered_*` / `_frame_seconds`
+remapping (§69). `_set_payload()` (`inSet`) lists the folder's videos in
+order. `onFolderScanned` and every move carry it, and `drawPicks` draws it
+only in the folder view, without the × (a folder's set is the folder).
