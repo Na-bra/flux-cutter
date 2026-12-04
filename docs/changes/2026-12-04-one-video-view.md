@@ -32,10 +32,13 @@ toolbar.
     For all 3 videos: ep1.mp4, ep2.mp4, ep3.mp4.
     [ Live action          ]  [ Animation                          ]
     [ Your last answer     ]  [ Needs the animation face model... ]
-                                                            Cancel
+                                                 Cancel  [ Confirm ]
 
-- Your last answer is pre-selected, so Enter repeats it. The arrow keys move
-  between the two, and Escape or Cancel scans nothing.
+- **Clicking a type only chooses it** (changed after you tried it).
+  **Confirm** starts the scan, so a slip of the mouse doesn't start an
+  hour-long scan of the wrong kind.
+- Your last answer starts out chosen, so Enter or Confirm repeats it. The
+  arrow keys choose the other one, and Escape or Cancel scans nothing.
 - If a type's face model still has to be downloaded, the prompt says so
   under its button.
 - The answer applies to everything that press scans. A batch of animation
@@ -100,7 +103,7 @@ Content type box used to set, so the same kept scans are found.
   and Enter queued all three as animation. Three tabs appeared, the source
   box went back to ep1.mp4, and hovering showed "— animation". The next
   Scan pre-selected Animation, and Escape closed it with nothing queued.
-  Advanced showed the Animation settings and switched to Live action once
+  Clicking a type left the prompt open with nothing queued until Confirm was pressed, and only the chosen type was outlined. Advanced showed the Animation settings and switched to Live action once
   the queue was empty. No script errors.
 
 What I couldn't check: **the real window**. Please try choosing several

@@ -392,9 +392,13 @@
   .askType { box-sizing: border-box; overflow: hidden; }
   .askType .types button { display: grid; gap: 3px; align-content: start; height: auto; min-width: 0; white-space: normal; text-align: left; padding: 10px 12px; border: 1px solid var(--rule); border-radius: 4px; background: var(--sunk); color: var(--ink); font-size: .9rem; line-height: 1.25; }
   .askType .types button span { font-family: var(--mono); font-size: .6rem; line-height: 1.35; color: var(--faint); white-space: normal; overflow-wrap: anywhere; }
-  .askType .types button.last { border-color: var(--accent); }
-  .askType .types button:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-  .askType .foot { display: flex; justify-content: flex-end; margin-top: 12px; }
+  /* The one chosen: Confirm scans with it. */
+  .askType .types button[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); background: var(--accent-soft); }
+  /* Focus follows the choice, so the chosen look is the only one: two red
+     outlines read as two answers. */
+  .askType .types button:focus, .askType .types button:focus-visible { outline: none; }
+  .askType .foot { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 14px; }
+  .askType .foot .primary { min-width: 7rem; }
   /* Which kind's settings the Advanced panel is showing. */
   .advanced .which { display: flex; align-items: center; gap: 10px; font-size: .78rem; color: var(--muted); }
   .advanced .which .seg { margin-left: 0; }
@@ -626,7 +630,10 @@
     <h3 id="askTypeTitle">Animation or live action?</h3>
     <p id="askTypeWhat"></p>
     <div class="types" id="askTypes"></div>
-    <div class="foot"><button type="button" class="ghost" id="askTypeCancel">Cancel</button></div>
+    <div class="foot">
+      <button type="button" class="ghost" id="askTypeCancel">Cancel</button>
+      <button type="button" class="primary" id="askTypeConfirm">Confirm</button>
+    </div>
   </dialog>
 
   <!-- The three settings that change most what a scan finds, for the
@@ -1101,18 +1108,27 @@
 
   // ------------------------------------------- animation or live action?
   //
-  // Asked each time Scan is pressed (#73), for everything that press scans,
-  // with the last answer ready for Enter. Says so when a kind's face model
-  // has still to be downloaded. Resolves to the kind, or null for Cancel.
+  // Asked each time Scan is pressed (#73), for everything that press scans.
+  // Clicking a kind chooses it and nothing more; Confirm scans. The last
+  // answer starts chosen, so Enter repeats it. Says so when a kind's face
+  // model has still to be downloaded. Resolves to the kind, or null.
   async function askType(what) {
     const box = $("askType");
     let types = (state.modes || []).map(m => ({ id: m.id, label: m.label, ready: true, needs: null }));
     try { types = (await pywebview.api.scan_types()).types || types; } catch (error) { /* keep the list */ }
     $("askTypeWhat").textContent = what;
     $("askTypes").innerHTML = types.map(t => `
-      <button type="button" data-type="${t.id}" class="${t.id === state.lastType ? "last" : ""}">
+      <button type="button" data-type="${t.id}" aria-pressed="${t.id === state.lastType}">
         ${esc(t.label)}<span>${!t.ready ? esc(t.needs || "Needs a download first") : t.id === state.lastType ? "Your last answer" : "&nbsp;"}</span>
       </button>`).join("");
+    let chosen = types.some(t => t.id === state.lastType) ? state.lastType : (types[0] || {}).id;
+    const choose = (kind) => {
+      chosen = kind;
+      box.querySelectorAll("button[data-type]").forEach(b => {
+        b.setAttribute("aria-pressed", b.dataset.type === kind);
+        if (b.dataset.type === kind) b.focus();
+      });
+    };
     return new Promise((resolve) => {
       const done = (answer) => {
         box.removeEventListener("click", onClick);
@@ -1122,20 +1138,28 @@
         resolve(answer);
       };
       const onClick = (e) => {
-        const chosen = e.target.closest("button[data-type]");
-        if (chosen) done(chosen.dataset.type);
+        const kind = e.target.closest("button[data-type]");
+        if (kind) choose(kind.dataset.type);
+        else if (e.target.closest("#askTypeConfirm")) done(chosen || null);
         else if (e.target.closest("#askTypeCancel")) done(null);
       };
-      // The arrow keys move between the two, and are claimed either way:
-      // a key nothing takes makes macOS sound its alert.
+      // The arrow keys choose the other kind and Enter confirms, wherever
+      // the focus is but Cancel. Both are claimed: a key nothing takes
+      // makes macOS sound its alert.
       const onKey = (e) => {
+        if (e.key === "Enter") {
+          if (document.activeElement && document.activeElement.id === "askTypeCancel") return;
+          e.preventDefault();
+          done(chosen || null);
+          return;
+        }
         if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
         e.preventDefault();
         const buttons = [...box.querySelectorAll("button[data-type]")];
-        const at = buttons.indexOf(document.activeElement);
+        const at = buttons.findIndex(b => b.dataset.type === chosen);
         const step = e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1;
         const next = buttons[(Math.max(at, 0) + step + buttons.length) % buttons.length];
-        if (next) next.focus();
+        if (next) choose(next.dataset.type);
       };
       // Escape.
       const onCancel = (e) => { e.preventDefault(); done(null); };
@@ -1143,7 +1167,7 @@
       box.addEventListener("keydown", onKey);
       box.addEventListener("cancel", onCancel);
       box.showModal();
-      const ready = box.querySelector("button.last") || box.querySelector("button[data-type]");
+      const ready = box.querySelector('button[data-type][aria-pressed="true"]');
       if (ready) ready.focus();
     });
   }
