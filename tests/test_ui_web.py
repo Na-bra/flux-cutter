@@ -3623,3 +3623,31 @@ def test_the_page_draws_a_tab_for_each_video_once_there_are_two(tmp_path):
     assert "12 people" in html and "1 person" in html and "waiting" in html
     assert html.count('class="dot"') == 1
     assert 'aria-current="true"' in html and html.count('aria-current="true"') == 1
+
+
+def test_the_heading_names_the_video_on_screen(tmp_path):
+    """Episodes of one show have the same faces, so the cards alone do not
+    say which tab is showing; the heading does."""
+    said = run_page(
+        """
+        const seen = [];
+        state.view = "video";
+        titleGallery(); seen.push(drawn().galleryTitle.textContent);
+        state.drawn.video = { videoName: "ep2.mp4" };
+        titleGallery(); seen.push(drawn().galleryTitle.textContent);
+        state.drawn.video = null; state.tabs = [{ path: "/v/ep3.mp4" }]; state.video = "/v/ep3.mp4";
+        titleGallery(); seen.push(drawn().galleryTitle.textContent);
+        state.view = "folder";
+        titleGallery(); seen.push(drawn().galleryTitle.textContent);
+        console.log(JSON.stringify(seen));
+        """,
+        tmp_path,
+    )
+
+    assert said == [
+        "Who's in this video",
+        "Who's in ep2.mp4",
+        # A tab still waiting for its scan is named too.
+        "Who's in ep3.mp4",
+        "Who's in this folder",
+    ]

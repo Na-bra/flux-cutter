@@ -57,6 +57,14 @@ listed under the toolbar, numbered, with **↑ ↓** (and the arrow keys) to
 change the order a reel or scene pack plays them in. They start in name
 order. This is the list from #54, moved from the Videos view.
 
+**Which video you're looking at is now obvious** (added after you tried
+it). Episodes of one show have the same people, so switching tabs used to
+look like nothing had happened: only the tab's thin outline moved. Now:
+
+- **The tab on screen is filled** in red, not just outlined.
+- **The heading names the video**: "Who's in ep2.mp4" instead of "Who's in
+  this video". A tab still waiting for its scan is named too.
+
 ## What went
 
 - **The Videos view's combined cast of hand-picked videos.** Picked videos

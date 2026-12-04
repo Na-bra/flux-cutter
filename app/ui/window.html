@@ -366,7 +366,11 @@
      own (#71). Hidden until there are two, so one video looks as it did. */
   .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 12px; }
   .tabs .tab { display: inline-flex; align-items: center; border: 1px solid var(--rule); border-radius: 4px; background: var(--sunk); max-width: 18rem; }
-  .tabs .tab.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  /* The tab on screen is filled, not just outlined: episodes of one show
+     have the same faces, so the cards alone do not say which it is. */
+  .tabs .tab.on { border-color: var(--accent); background: var(--accent); }
+  .tabs .tab.on > button, .tabs .tab.on .count { color: var(--accent-ink); }
+  .tabs .tab.on .dot { background: var(--accent-ink); }
   .tabs .tab > button { border: 0; background: transparent; color: var(--ink); font-size: .76rem; }
   .tabs .tab .open { display: inline-flex; align-items: center; gap: 7px; min-width: 0; height: 28px; padding: 0 4px 0 9px; }
   .tabs .tab .open b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -443,7 +447,7 @@
   .status .msg b { font-weight: 500; font-style: italic; color: var(--ink); }
   .bar { height: 3px; border-radius: 0; background: var(--rule); }
   .gallery { background: var(--ground); padding: 22px 24px 28px; }
-  .gallery-head h2 { font-size: 1.6rem; font-weight: 400; }
+  .gallery-head h2 { font-size: 1.6rem; font-weight: 400; min-width: 0; overflow-wrap: anywhere; }
   .gallery-head .meta { color: var(--muted); }
   .rail { background: var(--surface); padding: 22px 24px; border-left-color: var(--rule); }
   .picked { background: var(--ground); border-radius: 0; border: 1px solid var(--rule); border-left: 3px solid var(--accent); }
@@ -854,8 +858,7 @@
       b.setAttribute("aria-pressed", b.dataset.view === view));
     showSource();
     drawTabs();
-    $("galleryTitle").textContent =
-      view === "folder" ? "Who's in this folder" : "Who's in this video";
+    titleGallery();
     const drawn = view === "video" ? state.drawn.video : state.drawn.folder;
     closeCuts();
     $("question").hidden = true;
@@ -1299,7 +1302,17 @@
     state.drawn.video = d;
     drawPeople(d);
     showScanMeta(d);
+    titleGallery();
   };
+
+  // The heading names the video on screen -- "Who's in ep2.mp4" -- since
+  // with a tab per episode the cards can look the same from one to the next.
+  function titleGallery() {
+    if (state.view === "folder") { $("galleryTitle").textContent = "Who's in this folder"; return; }
+    const d = state.drawn.video;
+    const name = d && d.videoName ? d.videoName : state.tabs.length ? fileName(state.video) : "";
+    $("galleryTitle").textContent = name ? "Who's in " + name : "Who's in this video";
+  }
 
   function showScanMeta(d) {
     $("galleryMeta").textContent = "sorted by screen time";
@@ -1375,6 +1388,7 @@
     if (r.path) { state.video = r.path; state.videos = [r.path]; }
     if (state.view !== "video") return;
     showSource();
+    titleGallery();
     if (r.filename) $("fname").value = r.filename;
     if (r.format) $("fmt").value = r.format;
     state.pack = r.pack || "";
