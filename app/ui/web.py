@@ -57,12 +57,10 @@ from app.faces.edits import EditError
 from app.ui.folder import (
     CastPerson,
     FolderScan,
-    add_videos,
     cast_of,
     detach_cards,
     discard_people,
     join_people,
-    merged_answers,
     together,
     cast_preview_frames,
     export_cast,
@@ -76,7 +74,6 @@ from app.ui.folder import (
     repeated_seconds,
     same_file,
     scan_folder,
-    without_video,
 )
 from app.video import cuts, scenepack
 from app.video.cutter import (
@@ -288,6 +285,9 @@ class _VideoTab:
     fresh: bool = False
     # The queued scan that will fill it, while there is one.
     job: int | None = None
+    # What it was scanned as -- animation or live action -- for the tab's
+    # tooltip: each Scan press asks, so one tab can be either.
+    mode: str | None = None
     saved: dict | None = None
     # What the file name box held when the tab was left. The page's, not
     # Python's: the box can hold a name typed by hand.
@@ -334,21 +334,10 @@ class Bridge:
         # an MKV makes an MKV reel -- until someone picks another.
         self._format = DEFAULT_EXPORT_FORMAT
         # A folder is its own view with its own state, so opening one does
-        # not throw away a single video already scanned, or the reverse.
-        # A set of videos picked one by one is the same state: one cast of
-        # several videos, held here whether a folder or a picker filled it.
+        # not throw away the videos already scanned, or the reverse. One
+        # cast of several videos, in the order a reel joins them
+        # (`move_folder_video`).
         self._folder: FolderScan | None = None
-        # Which of the two filled it, so the window can say whose cast is
-        # on screen -- there is one, and scanning in either view replaces
-        # the other's.
-        self._cast_source = "folder"
-        # The videos picked one by one, in the order they are joined in --
-        # the order they were picked until somebody changes it
-        # (`move_picked_video`). The videos view's own source, as a folder
-        # path is the folder view's. They are what the next scan of that
-        # view scans, and they outlive it, so one more can be added to a
-        # set already on screen.
-        self._picked: list[Path] = []
         self._answers = Answers()
         self._cast: list[CastPerson] = []
         self._questions: list = []
@@ -566,7 +555,11 @@ class Bridge:
         one put there some other way -- which is how the tests load one.
         """
         if self._active_tab is None and self._scan_result is not None:
-            tab = _VideoTab(path=self._scan_result.video_path, state="ready")
+            tab = _VideoTab(
+                path=self._scan_result.video_path,
+                state="ready",
+                mode=self._scan_settings.mode if self._scan_settings is not None else None,
+            )
             self._tabs.insert(0, tab)
             self._active_tab = tab
 
@@ -629,6 +622,7 @@ class Bridge:
                     "people": len(result.people) if result is not None else None,
                     "fresh": tab.fresh,
                     "active": tab is self._active_tab,
+                    "type": MODES[tab.mode].display_name if tab.mode in MODES else None,
                 }
             )
         return {"tabs": tabs}
@@ -777,14 +771,18 @@ class Bridge:
     # ------------------------------------------------------------- choices
 
     def choose_video(self) -> dict:
+        """One video or several, for the next press of Scan (#73).
+
+        Each is scanned on its own into a tab of its own; a reel across
+        several videos is the folder view's.
+        """
         chosen = self.window.create_file_dialog(
             webview.FileDialog.OPEN,
-            allow_multiple=False,
+            allow_multiple=True,
             file_types=(f"Video files ({PICKER_PATTERN})", "All files (*.*)"),
         )
-        if not chosen:
-            return {"path": None}
-        return {"path": str(chosen[0])}
+        paths = [str(path) for path in (chosen or [])]
+        return {"paths": paths, "path": paths[0] if paths else None}
 
     def choose_folder(self) -> dict:
         chosen = self.window.create_file_dialog(webview.FileDialog.FOLDER)
@@ -792,19 +790,23 @@ class Bridge:
             return {"path": None}
         return {"path": str(chosen[0])}
 
-    def choose_videos(self) -> dict:
-        """Adds videos to the videos view, from one dialog or many.
+    def scan_types(self) -> dict:
+        """The two kinds of footage, for the question Scan asks first.
 
-        Several files at once, and the dialog opens again for a file in
-        another folder: episodes 3, 7 and 12 of a show kept in three
-        places are three visits to this and one set of three videos.
+        Asked fresh each time rather than read once at startup: a model
+        fetched by the last scan is not one this one still needs.
         """
-        chosen = self.window.create_file_dialog(
-            webview.FileDialog.OPEN,
-            allow_multiple=True,
-            file_types=(f"Video files ({PICKER_PATTERN})", "All files (*.*)"),
-        )
-        return self._pick(chosen or [])
+        return {
+            "types": [
+                {
+                    "id": mode,
+                    "label": MODES[mode].display_name,
+                    "ready": availability(mode).usable,
+                    "needs": None if availability(mode).usable else availability(mode).describe(),
+                }
+                for mode in mode_ids()
+            ]
+        }
 
     def set_mode(self, mode: str) -> dict:
         """Records the content type and says what it still needs.
@@ -853,65 +855,113 @@ class Bridge:
 
     def start_scan(self, video: str, mode: str, interval: float) -> dict:
         """Queues a scan of one video. It runs when the jobs before it are done."""
-        path = Path(video.strip()) if video else None
-        if path is None or not path.is_file():
+        return self.start_scans([video] if video else [], mode, interval)
+
+    def start_scans(self, videos, mode: str, interval: float) -> dict:
+        """Queues a scan of each video chosen, each into a tab of its own (#73).
+
+        All at the one content type and sampling interval asked for. A video
+        whose scan is already on its way to its tab is passed over and said
+        so; the rest are queued. Videos already scanned with people chosen
+        or cuts edited on them are named in one question first, since a new
+        scan clears both.
+        """
+        paths = [Path(str(video).strip()) for video in (videos or []) if str(video).strip()]
+        paths = [path for path in paths if path.is_file()]
+        if not paths:
             return {"started": False, "reason": "Choose a video first."}
 
         if mode in MODES:
             self._mode = mode
         settings = self._tuned(float(interval))
-        key = ("scan", str(path), settings)
-        refused = self._queued_already(key, "That scan")
-        if refused is not None:
-            return refused
-        # Asked before the tabs are locked, as closing a tab is.
-        tab = self._tab_for(path)
-        pending = tab is not None and tab.job is not None and self._queue.find(tab.job) is not None
-        if tab is not None and not pending and self._left_work_on(tab) and self.window is not None:
-            if not self.window.create_confirmation_dialog(
-                f"Scan {path.name} again?",
-                "The new scan replaces its tab when it is done. The people "
-                "chosen there and any edits to their cut list are cleared.",
-            ):
-                return {"started": False, "reason": None, **self._queue_payload()}
-        with self._tabs_lock:
-            self._adopt()
+
+        refusals: dict[Path, str] = {}
+        for path in paths:
+            if self._queue.keyed(("scan", str(path), settings)) is not None:
+                refusals[path] = "That scan is already in the queue." if len(paths) == 1 else (
+                    f"{path.name} is already in the queue."
+                )
+                continue
             tab = self._tab_for(path)
             if tab is not None and tab.job is not None and self._queue.find(tab.job) is not None:
                 # One tab per video, and one scan on its way to it: two
                 # would arrive one after the other, the second undoing what
                 # was chosen on the first.
-                return {
-                    "started": False,
-                    "reason": f"{path.name} is already being scanned.",
-                    **self._queue_payload(),
-                }
-            # The settings are the scan's own, handed to its worker. They are
-            # not the tab on screen's until its scan arrives: an edit made
-            # there meanwhile is written under the settings its cards came from.
-            job = self._start(
-                self._scan_worker,
-                path,
-                settings,
-                kind="scan",
-                title="Scan",
-                detail=path.name,
-                status=f"Scanning {path.name}…",
-                key=key,
-            )
-            if tab is None:
-                tab = _VideoTab(path=path)
-                self._tabs.append(tab)
-                if self._active_tab is None:
-                    # The first video scanned is the one on screen, as it
-                    # always was. Later ones wait in their tabs until opened.
-                    self._active_tab = tab
-                    self._unstash(None)
-            if job is not None and job.state == "waiting":
-                tab.state = "waiting"
-            tab.job = job.id if job is not None else None
+                refusals[path] = f"{path.name} is already being scanned."
+        wanted = [path for path in paths if path not in refusals]
+        if not wanted:
+            return {
+                "started": False,
+                "reason": " ".join(dict.fromkeys(refusals.values())),
+                **self._queue_payload(),
+            }
+
+        # Asked before the tabs are locked: a scan finishing while the
+        # dialog is open would otherwise hold up the queue until it closed.
+        worked = [path for path in wanted if (tab := self._tab_for(path)) and self._left_work_on(tab)]
+        if worked and self.window is not None:
+            names = ", ".join(path.name for path in worked)
+            if not self.window.create_confirmation_dialog(
+                f"Scan {names} again?" if len(worked) == 1 else f"Scan {len(worked)} videos again?",
+                (
+                    "The new scan replaces its tab when it is done."
+                    if len(worked) == 1
+                    else f"{names} have work on them. Each new scan replaces its tab when it is done."
+                )
+                + " The people chosen there and any edits to their cut list are cleared.",
+            ):
+                return {"started": False, "reason": None, **self._queue_payload()}
+
+        with self._tabs_lock:
+            self._adopt()
+            for path in wanted:
+                self._queue_scan(path, settings)
         self._tabs_changed()
-        return {"started": True, **self._queue_payload(), **self._tabs_payload()}
+        note = None
+        if refusals:
+            others = len(wanted)
+            note = (
+                " ".join(refusals.values())
+                + f" Queued the other {others if others > 1 else 'one'}."
+            )
+        return {
+            "started": True,
+            "queued": len(wanted),
+            "note": note,
+            **self._queue_payload(),
+            **self._tabs_payload(),
+        }
+
+    def _queue_scan(self, path: Path, settings: ScanSettings) -> None:
+        """Queues one video's scan and gives it its tab. Called with the tabs locked.
+
+        The settings are the scan's own, handed to its worker. They are not
+        the tab on screen's until its scan arrives: an edit made there
+        meanwhile is written under the settings its cards came from.
+        """
+        tab = self._tab_for(path)
+        job = self._start(
+            self._scan_worker,
+            path,
+            settings,
+            kind="scan",
+            title="Scan",
+            detail=path.name,
+            status=f"Scanning {path.name}…",
+            key=("scan", str(path), settings),
+        )
+        if tab is None:
+            tab = _VideoTab(path=path)
+            self._tabs.append(tab)
+            if self._active_tab is None:
+                # The first video scanned is the one on screen, as it
+                # always was. Later ones wait in their tabs until opened.
+                self._active_tab = tab
+                self._unstash(None)
+        if job is not None and job.state == "waiting":
+            tab.state = "waiting"
+        tab.job = job.id if job is not None else None
+        tab.mode = settings.mode
 
     def _left_work_on(self, tab: _VideoTab) -> bool:
         """Whether a tab has people chosen or cuts edited, which a new scan clears."""
@@ -938,6 +988,7 @@ class Bridge:
                     self._active_tab = tab
                     self._unstash(None)
             tab.state = "scanning"
+            tab.mode = settings.mode
         self._tabs_changed()
 
         def report(fraction: float, timestamp: float) -> None:
@@ -2302,19 +2353,7 @@ class Bridge:
         return {"started": True, **self._queue_payload()}
 
     def _folder_worker(self, folder: Path, settings: ScanSettings) -> None:
-        self._scan_set(
-            [folder], settings, source="folder", event="onFolderScanned", name=folder.name
-        )
-
-    def _scan_set(
-        self, paths: list[Path], settings: ScanSettings, source: str, event: str, name: str
-    ) -> None:
-        """Scans a folder, or videos picked one by one, and draws its cast.
-
-        One body for both: below this a set of videos is a set of videos
-        (app/ui/folder.py), so the only difference is which view said so
-        and what the window calls what it scanned.
-        """
+        """Scans every video in a folder, and draws one cast across them."""
 
         def video(index: int, total: int, path: Path) -> None:
             self._status(f"Scanning {path.name} ({index + 1} of {total})…")
@@ -2330,7 +2369,7 @@ class Bridge:
 
         try:
             scanned = scan_folder(
-                paths,
+                [folder],
                 settings,
                 on_video=video,
                 on_progress=report,
@@ -2350,7 +2389,6 @@ class Bridge:
         # Let go of the set this replaces only once no queued export is
         # still going to cut it (`_release`).
         self._release(replaced)
-        self._cast_source = source
         # Answers given the last time these videos were open still hold.
         self._answers = load_answers(scanned)
         self._cast_chosen = []
@@ -2363,11 +2401,11 @@ class Bridge:
         formats = [export_format_for(result.video_path) for result in scanned.videos]
         self._format = max(set(formats), key=formats.count) if formats else DEFAULT_EXPORT_FORMAT
         self._emit(
-            event,
+            "onFolderScanned",
             {
                 **self._cast_payload(),
-                **self._picked_payload(),
-                "folderName": name,
+                **self._set_payload(),
+                "folderName": folder.name,
                 "format": self._format,
             },
         )
@@ -2445,9 +2483,6 @@ class Bridge:
             ],
             "videoCount": len(videos),
             "videos": [result.video_path.name for result in videos],
-            # Which view this cast belongs to: there is one cast, and
-            # scanning in either view replaces the other's.
-            "source": self._cast_source,
             "skipped": [
                 {"video": path.name, "reason": reason} for path, reason in self._folder.skipped
             ],
@@ -2823,120 +2858,39 @@ class Bridge:
 
     # ------------------------------------------- videos picked one by one
 
-    def _pick(self, paths) -> dict:
-        """Adds videos to the videos view, and scans any that are new to it.
-
-        The list is the view's source and outlives a scan of it, so adding
-        to a set already on screen is adding to the cast: only the new
-        videos are scanned -- `add_videos` passes over the ones the set
-        already holds, and that scan reuses a kept scan as any scan does --
-        and the people found in them join the people already there.
-
-        A video that is already in the list, or is not a file, is passed
-        over in silence: picking the same episode twice is a slip, not an
-        instruction to cut it twice.
-        """
-        known = {same_file(path) for path in self._picked}
-        added = []
-        for chosen in paths:
-            path = Path(str(chosen))
-            if same_file(path) in known or not path.is_file():
-                continue
-            known.add(same_file(path))
-            self._picked.append(path)
-            added.append(path)
-
-        if not added:
-            return {**self._picked_payload(), "added": 0, "scanning": False}
-        # Not while anything is queued. This scan grows the set on screen,
-        # and a set that is about to be replaced or cut by a job already in
-        # the queue is not the set it would be growing. The videos stay in
-        # the list, and the next press of Scan queues them like any other.
-        growing = self._folder is not None and self._cast_source == "videos" and not self._busy()
-        if growing:
-            self._start(
-                self._add_worker,
-                added,
-                kind="scan",
-                title="Scan what was added",
-                detail=", ".join(path.name for path in added),
-                status="Scanning what was added…",
-            )
-        return {**self._picked_payload(), "added": len(added), "scanning": growing}
-
-    def remove_picked_video(self, path: str) -> dict:
-        """Takes one video out of the videos view, and out of the cast.
-
-        Its cards go with it, which can leave two people where the cast had
-        joined one across it and another video -- so the cast is built
-        again from what is left rather than edited in place.
-        """
-        if self._busy():
-            return {"removed": False, "reason": "Not while a job is running."}
-        wanted = same_file(Path(str(path)))
-        if not any(same_file(picked) == wanted for picked in self._picked):
-            return {"removed": False, "reason": "That video is not in this set."}
-
-        if self._folder is not None and self._cast_source == "videos":
-            try:
-                self._folder = without_video(self._folder, Path(str(path)))
-            except EditError as error:
-                return {"removed": False, "reason": str(error), **self._picked_payload()}
-            # Every card after it in the set has moved, and an answer and a
-            # frame length are both held by position.
-            self._answers = load_answers(self._folder)
-            self._cast_chosen = []
-            self._frame_seconds = {}
-            self._rebuild_cast()
-            self._picked = [p for p in self._picked if same_file(p) != wanted]
-            return {
-                "removed": True,
-                **self._picked_payload(),
-                **self._cast_payload(),
-                "note": f"Removed {Path(str(path)).name} from the set.",
-            }
-
-        self._picked = [p for p in self._picked if same_file(p) != wanted]
-        return {"removed": True, **self._picked_payload()}
-
-    def move_picked_video(self, path: str, direction: int) -> dict:
-        """Moves one video up or down the set, and so up or down the reel.
+    def move_folder_video(self, path: str, direction: int) -> dict:
+        """Moves one video of the folder up or down the set, and so the reel.
 
         The set's order is the order a reel or a scene pack joins its
-        videos in (`folder.reordered`), and this is how it is chosen:
-        episodes picked in whatever order the dialogs offered them can be
-        put in the order they should play.
+        videos in (`folder.reordered`). A folder comes in name order, and
+        this is how episode 7 is made to play before episode 3 (#54, moved
+        here from the videos view in #73).
 
-        A set already on screen is put in the new order there and then --
-        nothing is scanned again -- so the rail describes the reel the
-        export would now cut. The cut list goes back to the plan, as it
-        does when a video joins the set: a cut's number is its place in the
-        finished file, and every one of them has just moved.
+        Nothing is scanned again: the cast is put in the new order there and
+        then, so the rail describes the reel the export would now cut. The
+        cut list goes back to the plan, since a cut's number is its place in
+        the finished file and every one of them has just moved.
 
         Refused while a job runs, like every other change to the set: the
-        export in the queue was handed its own cuts, and the reel it is
-        writing is the one that was asked for.
+        export in the queue was handed its own cuts.
         """
         if self._busy():
             return {"moved": False, "reason": "Not while a job is running."}
+        if self._folder is None:
+            return {"moved": False, "reason": "Scan a folder first."}
+        order = [result.video_path for result in self._folder.videos]
         wanted = same_file(Path(str(path)))
-        at = next(
-            (position for position, p in enumerate(self._picked) if same_file(p) == wanted),
-            None,
-        )
+        at = next((i for i, p in enumerate(order) if same_file(p) == wanted), None)
         if at is None:
             return {"moved": False, "reason": "That video is not in this set."}
         to = at + (1 if int(direction) > 0 else -1)
-        if not 0 <= to < len(self._picked):
+        if not 0 <= to < len(order):
             # Already first or last. No complaint: the button that would do
             # it is drawn disabled, and a keyboard can still reach it.
-            return {"moved": False, "reason": None, **self._picked_payload()}
-        self._picked[at], self._picked[to] = self._picked[to], self._picked[at]
+            return {"moved": False, "reason": None, **self._set_payload()}
+        order[at], order[to] = order[to], order[at]
 
-        if self._folder is None or self._cast_source != "videos":
-            return {"moved": True, **self._picked_payload()}
-
-        self._folder, places = reordered(self._folder, self._picked)
+        self._folder, places = reordered(self._folder, order)
         # Everything held by a video's position moves with it: the answers
         # about its cards, whoever is chosen, and how long its frame lasts.
         self._answers = renumbered_answers(self._answers, places)
@@ -2946,125 +2900,30 @@ class Bridge:
             for video, seconds in self._frame_seconds.items()
         }
         self._rebuild_cast()
-        moved = self._picked[to].name
         return {
             "moved": True,
-            **self._picked_payload(),
+            **self._set_payload(),
             **self._cast_payload(),
             # Their reel is joined in another order now, so the rail is
-            # given the new one. The name in the box is left alone: nobody
-            # typed in it.
+            # given the new one. The name in the box is left alone.
             "chosen": self._chosen_payload(None) if self._cast_chosen else None,
-            "note": f"{moved} is now video {to + 1} of {len(self._picked)}.",
+            "note": f"{order[to].name} is now video {to + 1} of {len(order)}.",
         }
 
-    def _picked_payload(self) -> dict:
-        """The videos picked, as the page lists them.
-
-        In the order they are joined in, which is the order the list shows
-        and `move_picked_video` changes. Each says whether its people are
-        in the cast on screen, so one just added is not drawn as though it
-        had already been scanned.
-        """
-        scanned = set()
-        if self._folder is not None and self._cast_source == "videos":
-            scanned = {same_file(result.video_path) for result in self._folder.videos}
+    def _set_payload(self) -> dict:
+        """The folder's videos, in the order a reel joins them, for the list
+        under the toolbar."""
+        videos = self._folder.videos if self._folder is not None else []
         return {
-            "picked": [
+            "inSet": [
                 {
-                    "path": str(path),
-                    "name": path.name,
-                    # Where it came from, since two shows can both call
-                    # their third episode e3.mp4.
-                    "folder": path.parent.name,
-                    "scanned": same_file(path) in scanned,
+                    "path": str(result.video_path),
+                    "name": result.video_path.name,
+                    "folder": result.video_path.parent.name,
                 }
-                for path in self._picked
+                for result in videos
             ]
         }
-
-    def start_videos_scan(self, mode: str, interval: float) -> dict:
-        """Queues a scan of the videos picked, as one set with one cast."""
-        if not self._picked:
-            return {"started": False, "reason": "Choose some videos first."}
-
-        if mode in MODES:
-            self._mode = mode
-        settings = self._tuned(float(interval))
-        picked = list(self._picked)
-        key = ("videos-scan", tuple(str(path) for path in picked), settings)
-        refused = self._queued_already(key, "That scan of these videos")
-        if refused is not None:
-            return refused
-        self._start(
-            self._videos_worker,
-            picked,
-            settings,
-            kind="scan",
-            title="Scan videos",
-            detail=f"{len(picked)} video{'s' if len(picked) != 1 else ''}",
-            status=f"Scanning {len(picked)} video{'s' if len(picked) != 1 else ''}…",
-            key=key,
-        )
-        return {"started": True, **self._queue_payload()}
-
-    def _videos_worker(self, paths: list[Path], settings: ScanSettings) -> None:
-        self._scan_set(paths, settings, source="videos", event="onVideosScanned", name="")
-
-    def _add_worker(self, paths: list[Path]) -> None:
-        """Scans videos added to the set on screen, and grows its cast."""
-
-        def video(index: int, total: int, path: Path) -> None:
-            self._status(f"Scanning {path.name} ({index + 1} of {total})…")
-
-        def report(fraction: float, timestamp: float) -> None:
-            self._emit("onScanProgress", {"fraction": fraction, "timestamp": timestamp})
-
-        def downloading(description: str, fraction: float, done: int, total: int) -> None:
-            self._emit(
-                "onDownload",
-                {"description": description, "fraction": fraction, "done": done, "total": total},
-            )
-
-        try:
-            grown = add_videos(
-                self._folder,
-                paths,
-                on_video=video,
-                on_progress=report,
-                cancel=self._cancel,
-                on_download=downloading,
-                on_status=self._status,
-            )
-        except Cancelled:
-            # The set is as it was, and the videos stay in the list: the
-            # next press of Scan scans them, and the rest reuse their
-            # kept scans.
-            self._emit("onScanCancelled")
-            return
-        except Exception as error:
-            self._emit("onFailed", {"title": "Scan failed", "detail": str(error)})
-            return
-
-        self._folder = grown
-        # The videos already in the set keep their places, so the answers
-        # in hand still hold; the new ones' are read from what was kept.
-        self._answers = merged_answers(grown, self._answers)
-        # Whoever is chosen stays chosen, by what they are made of
-        # (`_rebuild_cast`), so their reel grows to take in the new video.
-        self._rebuild_cast()
-        self._emit(
-            "onVideosAdded",
-            {
-                **self._cast_payload(),
-                **self._picked_payload(),
-                "added": [path.name for path in paths],
-                # Their reel is a longer reel now, so the rail is given
-                # the new one rather than left describing the old. The
-                # name in the box is left alone: nobody clicked anything.
-                "chosen": self._chosen_payload(None) if self._cast_chosen else None,
-            },
-        )
 
     # --------------------------------------------------------------- other
 

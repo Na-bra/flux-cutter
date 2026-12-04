@@ -1036,13 +1036,13 @@ def test_the_file_dialogs_use_the_current_pywebview_api(bridge):
 def test_choosing_a_video_reports_the_path(bridge):
     bridge.window = FakeWindow(dialog=["/videos/episode.mp4"])
 
-    assert bridge.choose_video() == {"path": "/videos/episode.mp4"}
+    assert bridge.choose_video() == {"paths": ["/videos/episode.mp4"], "path": "/videos/episode.mp4"}
 
 
 def test_cancelling_a_dialog_chooses_nothing(bridge):
     bridge.window = FakeWindow(dialog=None)
 
-    assert bridge.choose_video() == {"path": None}
+    assert bridge.choose_video() == {"paths": [], "path": None}
     assert bridge.choose_folder() == {"path": None}
 
 
@@ -1959,7 +1959,7 @@ def test_an_answered_question_is_not_asked_again_after_reopening(bridge, monkeyp
     assert reopened.window.emitted("onFolderScanned")["questions"] == []
 
 
-# ----------------------------------------- several videos picked by hand
+# ------------------------------------- several videos chosen at once (#73)
 
 
 @pytest.fixture
@@ -1973,6 +1973,141 @@ def two_videos(tmp_path):
     return paths
 
 
+def test_the_dialog_takes_one_video_or_several(bridge, two_videos):
+    asked = {}
+
+    class Dialog(FakeWindow):
+        def create_file_dialog(self, *args, **kwargs):
+            asked.update(kwargs)
+            return [str(path) for path in two_videos]
+
+    bridge.window = Dialog()
+    chosen = bridge.choose_video()
+
+    assert asked["allow_multiple"] is True
+    assert chosen["paths"] == [str(path) for path in two_videos]
+    assert chosen["path"] == str(two_videos[0])
+
+
+def test_a_cancelled_dialog_chooses_nothing(bridge):
+    bridge.window = FakeWindow(dialog=None)
+
+    assert bridge.choose_video() == {"paths": [], "path": None}
+
+
+def test_scanning_several_videos_queues_one_scan_each_into_a_tab_each(bridge, two_videos):
+    HeldJob(bridge)
+
+    answer = bridge.start_scans([str(path) for path in two_videos], "animation", 1.0)
+
+    assert answer["started"] is True and answer["queued"] == 2
+    assert [job["detail"] for job in answer["queue"]] == ["reel.mp4", "e3.mp4", "e7.mp4"]
+    assert [(t["name"], t["state"], t["type"]) for t in answer["tabs"]] == [
+        ("e3.mp4", "waiting", "Animation"),
+        ("e7.mp4", "waiting", "Animation"),
+    ]
+    # The first is the one on screen: nothing else was.
+    assert [t["active"] for t in answer["tabs"]] == [True, False]
+
+
+def test_each_video_is_scanned_as_the_type_asked_for(bridge, two_videos, monkeypatch):
+    started = []
+    monkeypatch.setattr(
+        bridge, "_start", lambda target, *args, **about: started.append(args) or None
+    )
+
+    bridge.start_scans([str(path) for path in two_videos], "animation", 1.0)
+
+    assert [settings.mode for _, settings in started] == ["animation", "animation"]
+    assert [settings.sample_interval for _, settings in started] == [1.0, 1.0]
+
+
+def test_a_video_already_on_its_way_is_passed_over_and_the_rest_queued(bridge, two_videos):
+    HeldJob(bridge)
+    bridge.start_scans([str(two_videos[0])], "live", 0.5)
+
+    answer = bridge.start_scans([str(path) for path in two_videos], "live", 1.0)
+
+    assert answer["started"] is True and answer["queued"] == 1
+    assert answer["note"] == "e3.mp4 is already being scanned. Queued the other one."
+    assert [job["detail"] for job in answer["queue"]] == ["reel.mp4", "e3.mp4", "e7.mp4"]
+
+
+def test_nothing_to_scan_says_why(bridge, two_videos):
+    HeldJob(bridge)
+    bridge.start_scans([str(path) for path in two_videos], "live", 0.5)
+
+    again = bridge.start_scans([str(path) for path in two_videos], "live", 0.5)
+
+    assert again["started"] is False
+    assert again["reason"] == "e3.mp4 is already in the queue. e7.mp4 is already in the queue."
+    assert bridge.start_scans([], "live", 0.5)["reason"] == "Choose a video first."
+
+
+def test_videos_with_work_on_them_are_asked_about_once(bridge, two_videos, monkeypatch):
+    monkeypatch.setattr(bridge, "_start_preview", lambda: None)
+    for path in two_videos:
+        monkeypatch.setattr(web, "scan", lambda *a, _path=path, **k: make_scan_result(str(_path)))
+        bridge._scan_worker(path, ScanSettings())
+        bridge.open_tab(str(path))
+        bridge.select_person(0, "")
+    asked = []
+
+    class Asking(FakeWindow):
+        def create_confirmation_dialog(self, title, message):
+            asked.append((title, message))
+            return False
+
+    bridge.window = Asking()
+
+    declined = bridge.start_scans([str(path) for path in two_videos], "live", 1.0)
+
+    assert declined["started"] is False and declined["reason"] is None
+    assert len(asked) == 1
+    assert asked[0][0] == "Scan 2 videos again?"
+    assert "e3.mp4, e7.mp4" in asked[0][1]
+
+
+def test_scan_says_which_types_are_ready(bridge, monkeypatch):
+    class Missing:
+        usable = False
+
+        def describe(self):
+            return "Needs the animation face model (downloaded on first scan)"
+
+    class Ready:
+        usable = True
+
+    monkeypatch.setattr(web, "availability", lambda mode: Missing() if mode == "animation" else Ready())
+
+    types = {t["id"]: t for t in bridge.scan_types()["types"]}
+
+    assert types["live"]["ready"] is True and types["live"]["needs"] is None
+    assert types["animation"]["ready"] is False
+    assert "downloaded on first scan" in types["animation"]["needs"]
+    assert types["animation"]["label"] == "Animation"
+
+
+# ----------------------------------- the order a folder's reel is joined in
+
+
+@pytest.fixture
+def season(bridge, tmp_path, monkeypatch):
+    """A folder of two episodes, scanned: e3 then e7, in name order."""
+    from app.ui import folder as folder_module
+
+    folder = tmp_path / "season"
+    folder.mkdir()
+    for name in ("e3.mp4", "e7.mp4"):
+        (folder / name).write_bytes(b"x")
+    monkeypatch.setattr(folder_module, "scan", lambda path, **kwargs: one_scan(path))
+    monkeypatch.setattr(folder_module, "find_folder_repeats", lambda *a, **k: {})
+    monkeypatch.setattr(bridge, "_start_cast_preview", lambda: None)
+    bridge._folder_worker(folder, ScanSettings.for_mode("live"))
+    bridge.paths = [folder / "e3.mp4", folder / "e7.mp4"]
+    return bridge
+
+
 def one_scan(path: Path) -> ScanResult:
     """A scan of a real path, with the same lead in every video."""
     return ScanResult(
@@ -1984,233 +2119,31 @@ def one_scan(path: Path) -> ScanResult:
     )
 
 
-@pytest.fixture
-def picking(bridge, monkeypatch):
-    """The bridge with its jobs run where they are started, and the scan
-    of a video faked: a set of videos end to end, in milliseconds."""
-    from app.ui import folder as folder_module
+def test_a_scanned_folder_lists_its_videos_in_the_order_they_are_joined(season):
+    scanned = season.window.emitted("onFolderScanned")
 
-    scanned = []
+    assert [v["name"] for v in scanned["inSet"]] == ["e3.mp4", "e7.mp4"]
+    assert [v["folder"] for v in scanned["inSet"]] == ["season", "season"]
 
-    def fake_scan(path, **kwargs):
-        scanned.append(path.name)
-        return one_scan(path)
 
-    monkeypatch.setattr(folder_module, "scan", fake_scan)
-    monkeypatch.setattr(folder_module, "find_folder_repeats", lambda *a, **k: {})
-    monkeypatch.setattr(bridge, "_start", lambda target, *args, **about: target(*args))
-    monkeypatch.setattr(bridge, "_start_cast_preview", lambda: None)
-    bridge.scanned = scanned
-    return bridge
-
-
-def pick(bridge, *paths) -> dict:
-    bridge.window = FakeWindow(dialog=[str(path) for path in paths])
-    return bridge.choose_videos()
-
-
-def test_choosing_several_videos_at_once_lists_them_all(bridge, two_videos):
-    chosen = pick(bridge, *two_videos)
-
-    assert [v["name"] for v in chosen["picked"]] == ["e3.mp4", "e7.mp4"]
-    assert [v["folder"] for v in chosen["picked"]] == ["show-a", "show-b"]
-    assert chosen["added"] == 2
-    # Nothing has been scanned, so nothing claims to have been.
-    assert [v["scanned"] for v in chosen["picked"]] == [False, False]
-    assert chosen["scanning"] is False
-
-
-def test_the_dialog_asks_for_more_than_one_file(bridge, two_videos):
-    asked = {}
-
-    class Dialog(FakeWindow):
-        def create_file_dialog(self, *args, **kwargs):
-            asked.update(kwargs)
-            return [str(two_videos[0])]
-
-    bridge.window = Dialog()
-    bridge.choose_videos()
-
-    assert asked["allow_multiple"] is True
-
-
-def test_videos_from_another_folder_join_the_ones_already_picked(bridge, two_videos):
-    pick(bridge, two_videos[0])
-
-    added = pick(bridge, two_videos[1])
-
-    assert [v["name"] for v in added["picked"]] == ["e3.mp4", "e7.mp4"]
-    assert added["added"] == 1
-
-
-def test_the_same_video_picked_twice_is_in_the_set_once(bridge, two_videos):
-    pick(bridge, two_videos[0])
-
-    again = pick(bridge, two_videos[0])
-
-    assert len(again["picked"]) == 1
-    assert again["added"] == 0
-    assert again["scanning"] is False
-
-
-def test_a_video_that_is_not_there_is_not_picked(bridge, tmp_path):
-    assert pick(bridge, tmp_path / "gone.mp4")["picked"] == []
-
-
-def test_pressing_scan_scans_the_videos_picked_as_one_set(bridge, two_videos, monkeypatch):
-    started = []
-    monkeypatch.setattr(bridge, "_start", lambda target, *args, **about: started.append((target, args)))
-    pick(bridge, *two_videos)
-
-    assert bridge.start_videos_scan("animation", 1.0)["started"] is True
-
-    target, (paths, settings) = started[0]
-    assert target == bridge._videos_worker
-    assert paths == two_videos
-    assert settings == ScanSettings.for_mode("animation", sample_interval=1.0)
-
-
-def test_a_scan_of_no_videos_is_refused(bridge):
-    assert bridge.start_videos_scan("live", 0.5)["started"] is False
-
-
-def test_the_videos_picked_are_drawn_as_one_cast(picking, two_videos):
-    pick(picking, *two_videos)
-
-    picking.start_videos_scan("live", 0.5)
-
-    drawn = picking.window.emitted("onVideosScanned")
-    assert picking.scanned == ["e3.mp4", "e7.mp4"]
-    assert drawn["videoCount"] == 2
-    assert drawn["videos"] == ["e3.mp4", "e7.mp4"]
-    # Which view the cast belongs to: there is one, and the folder view
-    # must not draw this one as its own.
-    assert drawn["source"] == "videos"
-    assert [v["scanned"] for v in drawn["picked"]] == [True, True]
-    # The same person in both, linked as a folder's cast links them.
-    assert drawn["people"][0]["videos"] == 2
-
-
-def test_adding_a_video_to_a_scanned_set_scans_only_that_one(picking, two_videos, tmp_path):
-    pick(picking, two_videos[0])
-    picking.start_videos_scan("live", 0.5)
-    assert picking.scanned == ["e3.mp4"]
-
-    added = pick(picking, two_videos[1])
-
-    assert added["scanning"] is True
-    assert picking.scanned == ["e3.mp4", "e7.mp4"]
-    grown = picking.window.emitted("onVideosAdded")
-    assert grown["added"] == ["e7.mp4"]
-    assert grown["videoCount"] == 2
-    assert grown["people"][0]["videos"] == 2
-    assert [v["scanned"] for v in grown["picked"]] == [True, True]
-
-
-def test_the_reel_of_whoever_is_chosen_grows_with_the_video_added(picking, two_videos):
-    pick(picking, two_videos[0])
-    picking.start_videos_scan("live", 0.5)
-    chosen = picking.select_cast_person(0, "")
-    assert chosen["videos"] == 1
-
-    pick(picking, two_videos[1])
-
-    grown = picking.window.emitted("onVideosAdded")
-    assert grown["selected"] == [0]
-    assert grown["chosen"]["videos"] == 2
-    assert grown["chosen"]["cuts"] >= chosen["cuts"]
-    # Nobody typed in the name box, so nothing is put in it.
-    assert grown["chosen"]["filename"] is None
-
-
-def test_a_video_added_while_a_job_runs_waits_for_the_next_scan(bridge, two_videos):
-    bridge._folder = make_folder()
-    bridge._cast_source = "videos"
-    HeldJob(bridge)
-
-    added = pick(bridge, two_videos[0])
-
-    assert added["added"] == 1
-    assert added["scanning"] is False
-
-
-def test_removing_a_video_takes_its_people_out_of_the_cast(picking, two_videos):
-    pick(picking, *two_videos)
-    picking.start_videos_scan("live", 0.5)
-    assert picking.window.emitted("onVideosScanned")["people"][0]["videos"] == 2
-
-    removed = picking.remove_picked_video(str(two_videos[1]))
-
-    assert removed["removed"] is True
-    assert [v["name"] for v in removed["picked"]] == ["e3.mp4"]
-    assert removed["videoCount"] == 1
-    assert removed["videos"] == ["e3.mp4"]
-    assert all(p["videos"] == 1 for p in removed["people"])
-
-
-def test_removing_a_video_before_scanning_only_shortens_the_list(bridge, two_videos):
-    pick(bridge, *two_videos)
-
-    removed = bridge.remove_picked_video(str(two_videos[0]))
-
-    assert removed["removed"] is True
-    assert [v["name"] for v in removed["picked"]] == ["e7.mp4"]
-    # No cast to redraw: nothing has been scanned.
-    assert "people" not in removed
-
-
-def test_the_only_video_left_in_a_scanned_set_is_not_removed(picking, two_videos):
-    pick(picking, two_videos[0])
-    picking.start_videos_scan("live", 0.5)
-
-    refused = picking.remove_picked_video(str(two_videos[0]))
-
-    assert refused["removed"] is False
-    assert refused["reason"]
-    assert [v["name"] for v in refused["picked"]] == ["e3.mp4"]
-
-
-def test_the_page_offers_the_three_things_that_can_be_scanned():
-    """A view that is not in the switch cannot be reached, and a set with
-    no list under it cannot be added to, taken from or put in an order."""
-    page = web._page()
-
-    assert 'data-view="videos"' in page
-    assert 'id="picks"' in page
-    assert "start_videos_scan" in page
-    assert "choose_videos" in page
-    assert "remove_picked_video" in page
-    assert "move_picked_video" in page
-    assert "data-move=" in page
-
-
-# ------------------------------------------- the order they are joined in
-
-
-def test_moving_a_video_down_the_set_moves_it_down_the_reel(picking, two_videos):
-    pick(picking, *two_videos)
-    picking.start_videos_scan("live", 0.5)
-
-    moved = picking.move_picked_video(str(two_videos[0]), 1)
+def test_moving_a_video_down_the_folder_moves_it_down_the_reel(season):
+    moved = season.move_folder_video(str(season.paths[0]), 1)
 
     assert moved["moved"] is True
-    assert [v["name"] for v in moved["picked"]] == ["e7.mp4", "e3.mp4"]
+    assert [v["name"] for v in moved["inSet"]] == ["e7.mp4", "e3.mp4"]
     # The set itself is in the new order, which is what an export cuts.
     assert moved["videos"] == ["e7.mp4", "e3.mp4"]
-    assert [r.video_path.name for r in picking._folder.videos] == ["e7.mp4", "e3.mp4"]
+    assert [r.video_path.name for r in season._folder.videos] == ["e7.mp4", "e3.mp4"]
     assert "e3.mp4 is now video 2 of 2" in moved["note"]
 
 
-def test_moving_a_video_up_the_set(picking, two_videos):
-    pick(picking, *two_videos)
-    picking.start_videos_scan("live", 0.5)
+def test_moving_a_video_up_the_folder(season):
+    moved = season.move_folder_video(str(season.paths[1]), -1)
 
-    moved = picking.move_picked_video(str(two_videos[1]), -1)
-
-    assert [v["name"] for v in moved["picked"]] == ["e7.mp4", "e3.mp4"]
+    assert [v["name"] for v in moved["inSet"]] == ["e7.mp4", "e3.mp4"]
 
 
-def test_the_reel_is_cut_in_the_order_the_set_is_in(picking, two_videos, monkeypatch, tmp_path):
+def test_the_reel_is_cut_in_the_order_the_folder_is_in(season, monkeypatch, tmp_path):
     """The promise of the whole thing: changing the order changes the order
     the cut joins the videos in."""
     cut = []
@@ -2220,24 +2153,21 @@ def test_the_reel_is_cut_in_the_order_the_set_is_in(picking, two_videos, monkeyp
         return None, []
 
     monkeypatch.setattr(web, "export_cast", fake_export)
-    pick(picking, *two_videos)
-    picking.start_videos_scan("live", 0.5)
-    picking.select_cast_person(0, "")
-    picking.start_folder_export(str(tmp_path), "first.mp4", "libx264", "High")
+    monkeypatch.setattr(season, "_start", lambda target, *args, **about: target(*args))
+    season.select_cast_person(0, "")
+    season.start_folder_export(str(tmp_path), "first.mp4", "libx264", "High")
 
-    picking.move_picked_video(str(two_videos[0]), 1)
-    picking.start_folder_export(str(tmp_path), "second.mp4", "libx264", "High")
+    season.move_folder_video(str(season.paths[0]), 1)
+    season.start_folder_export(str(tmp_path), "second.mp4", "libx264", "High")
 
     assert cut == [["e3.mp4", "e7.mp4"], ["e7.mp4", "e3.mp4"]]
 
 
-def test_whoever_is_chosen_stays_chosen_when_the_order_changes(picking, two_videos):
-    pick(picking, *two_videos)
-    picking.start_videos_scan("live", 0.5)
-    chosen = picking.select_cast_person(0, "")
+def test_whoever_is_chosen_stays_chosen_when_the_order_changes(season):
+    chosen = season.select_cast_person(0, "")
     assert chosen["videos"] == 2
 
-    moved = picking.move_picked_video(str(two_videos[0]), 1)
+    moved = season.move_folder_video(str(season.paths[0]), 1)
 
     assert moved["selected"] == [0]
     # Still the same person across both videos, and still the same reel.
@@ -2248,100 +2178,94 @@ def test_whoever_is_chosen_stays_chosen_when_the_order_changes(picking, two_vide
     assert moved["chosen"]["filename"] is None
 
 
-def test_an_answer_about_a_card_follows_its_video_when_the_order_changes(picking, two_videos):
+def test_an_answer_about_a_card_follows_its_video_when_the_order_changes(season):
     """An answer is about two cards, and a card is a video's position in
     the set: an answer left where it was would be about another video."""
     from app.faces.cast import CardRef
 
-    pick(picking, *two_videos)
-    picking.start_videos_scan("live", 0.5)
-    picking._answers.record(CardRef(0, 1), CardRef(1, 1), same=True)
+    season._answers.record(CardRef(0, 1), CardRef(1, 1), same=True)
 
-    picking.move_picked_video(str(two_videos[0]), 1)
+    season.move_folder_video(str(season.paths[0]), 1)
 
-    assert frozenset({CardRef(1, 1), CardRef(0, 1)}) in picking._answers.same
+    assert frozenset({CardRef(1, 1), CardRef(0, 1)}) in season._answers.same
 
 
-def test_the_first_video_cannot_move_up_and_the_last_cannot_move_down(picking, two_videos):
-    pick(picking, *two_videos)
-    picking.start_videos_scan("live", 0.5)
-
-    assert picking.move_picked_video(str(two_videos[0]), -1)["moved"] is False
-    assert picking.move_picked_video(str(two_videos[1]), 1)["moved"] is False
-    assert [r.video_path.name for r in picking._folder.videos] == ["e3.mp4", "e7.mp4"]
+def test_the_first_video_cannot_move_up_and_the_last_cannot_move_down(season):
+    assert season.move_folder_video(str(season.paths[0]), -1)["moved"] is False
+    assert season.move_folder_video(str(season.paths[1]), 1)["moved"] is False
+    assert [r.video_path.name for r in season._folder.videos] == ["e3.mp4", "e7.mp4"]
 
 
-def test_the_order_can_be_changed_before_anything_is_scanned(bridge, two_videos):
-    pick(bridge, *two_videos)
-
-    moved = bridge.move_picked_video(str(two_videos[1]), -1)
-
-    assert moved["moved"] is True
-    assert [v["name"] for v in moved["picked"]] == ["e7.mp4", "e3.mp4"]
-    # No cast to redraw: nothing has been scanned.
-    assert "people" not in moved
+def test_a_video_not_in_the_folder_cannot_be_moved(season, tmp_path):
+    assert season.move_folder_video(str(tmp_path / "e9.mp4"), 1)["moved"] is False
 
 
-def test_a_video_that_was_never_picked_cannot_be_moved(bridge, two_videos):
-    assert bridge.move_picked_video(str(two_videos[0]), 1)["moved"] is False
+def test_nothing_moves_before_a_folder_is_scanned(bridge, tmp_path):
+    assert bridge.move_folder_video(str(tmp_path / "e3.mp4"), 1)["reason"] == "Scan a folder first."
 
 
-def test_the_order_is_not_changed_while_a_job_runs(bridge, two_videos):
-    pick(bridge, *two_videos)
-    HeldJob(bridge)
+def test_the_order_is_not_changed_while_a_job_runs(season):
+    HeldJob(season)
 
-    refused = bridge.move_picked_video(str(two_videos[0]), 1)
+    refused = season.move_folder_video(str(season.paths[0]), 1)
 
     assert refused["moved"] is False
-    assert [p.name for p in bridge._picked] == ["e3.mp4", "e7.mp4"]
+    assert [r.video_path.name for r in season._folder.videos] == ["e3.mp4", "e7.mp4"]
 
 
-def test_the_page_numbers_the_set_and_offers_arrows_at_both_ends(tmp_path):
+def test_the_page_numbers_the_folder_s_videos_and_offers_arrows_at_both_ends(tmp_path):
     """What the list under the toolbar looks like, rendered: the number is
     the video's place in the reel, and the arrows are how it is changed."""
     drawn = run_page(
         """
-        state.view = "videos";
-        state.picked = [
-          { path: "/a/e3.mp4", name: "e3.mp4", folder: "show-a", scanned: true },
-          { path: "/b/e7.mp4", name: "e7.mp4", folder: "show-b", scanned: true },
-          { path: "/c/e9.mp4", name: "e9.mp4", folder: "show-c", scanned: false },
+        state.view = "folder";
+        state.inSet = [
+          { path: "/s/e3.mp4", name: "e3.mp4", folder: "season" },
+          { path: "/s/e7.mp4", name: "e7.mp4", folder: "season" },
+          { path: "/s/e9.mp4", name: "e9.mp4", folder: "season" },
         ];
         drawPicks();
-        console.log(JSON.stringify({ html: drawn().picks.innerHTML }));
+        const seen = { html: drawn().picks.innerHTML, hidden: drawn().picks.hidden };
+        state.view = "video";
+        drawPicks();
+        seen.hiddenInVideo = drawn().picks.hidden;
+        console.log(JSON.stringify(seen));
         """,
         tmp_path,
     )
     html = drawn["html"]
 
+    assert drawn["hidden"] is False and drawn["hiddenInVideo"] is True
     assert '<span class="order">1</span>' in html
     assert '<span class="order">3</span>' in html
-    assert html.count('data-move="/b/e7.mp4"') == 2
+    assert html.count('data-move="/s/e7.mp4"') == 2
     assert "Joined in this order" in html
+    # A folder's videos are the folder's: nothing to take out of it here.
+    assert "data-remove" not in html
     # The first cannot go earlier and the last cannot go later, so those
     # two buttons are drawn dead rather than pressed and refused.
-    first = html[html.index('data-move="/a/e3.mp4" data-dir="-1"'):]
+    first = html[html.index('data-move="/s/e3.mp4" data-dir="-1"'):]
     assert "disabled" in first[: first.index("</button>")]
-    last = html[html.index('data-move="/c/e9.mp4" data-dir="1"'):]
+    last = html[html.index('data-move="/s/e9.mp4" data-dir="1"'):]
     assert "disabled" in last[: last.index("</button>")]
-    middle = html[html.index('data-move="/b/e7.mp4" data-dir="-1"'):]
+    middle = html[html.index('data-move="/s/e7.mp4" data-dir="-1"'):]
     assert "disabled" not in middle[: middle.index("</button>")]
 
 
 def test_the_arrow_keys_move_the_focused_video(tmp_path):
     """Pressing an arrow key in the list did nothing but sound macOS's
-    alert: only the buttons were wired. Each video is now focusable, and
-    the keys move whichever has the focus, and say so to the page."""
+    alert: only the buttons were wired. Each video is focusable, and the
+    keys move whichever has the focus."""
     seen = run_page(
         """
-        state.view = "videos";
-        state.picked = [
-          { path: "/a/e3.mp4", name: "e3.mp4", folder: "show-a", scanned: true },
-          { path: "/b/e7.mp4", name: "e7.mp4", folder: "show-b", scanned: true },
+        state.view = "folder";
+        state.inSet = [
+          { path: "/s/e3.mp4", name: "e3.mp4", folder: "season" },
+          { path: "/s/e7.mp4", name: "e7.mp4", folder: "season" },
         ];
         const asked = [];
         globalThis.pywebview = { api: {
-          move_picked_video: async (path, dir) => { asked.push([path, dir]); return { moved: true, note: "Moved." }; },
+          move_folder_video: async (path, dir) => { asked.push([path, dir]); return { moved: true, note: "Moved." }; },
         } };
         const press = async (key, path, busyNow) => {
           state.busy = busyNow || null;
@@ -2355,12 +2279,12 @@ def test_the_arrow_keys_move_the_focused_video(tmp_path):
         };
         (async () => {
           const result = {
-            down: await press("ArrowDown", "/a/e3.mp4"),
-            right: await press("ArrowRight", "/a/e3.mp4"),
-            up: await press("ArrowUp", "/b/e7.mp4"),
-            upAtTop: await press("ArrowUp", "/a/e3.mp4"),
-            whileBusy: await press("ArrowDown", "/a/e3.mp4", "scan"),
-            letter: await press("a", "/a/e3.mp4"),
+            down: await press("ArrowDown", "/s/e3.mp4"),
+            right: await press("ArrowRight", "/s/e3.mp4"),
+            up: await press("ArrowUp", "/s/e7.mp4"),
+            upAtTop: await press("ArrowUp", "/s/e3.mp4"),
+            whileBusy: await press("ArrowDown", "/s/e3.mp4", "scan"),
+            letter: await press("a", "/s/e3.mp4"),
           };
           drawPicks();
           result.asked = asked;
@@ -2371,60 +2295,12 @@ def test_the_arrow_keys_move_the_focused_video(tmp_path):
         tmp_path,
     )
 
-    assert seen["asked"] == [["/a/e3.mp4", 1], ["/a/e3.mp4", 1], ["/b/e7.mp4", -1]]
+    assert seen["asked"] == [["/s/e3.mp4", 1], ["/s/e3.mp4", 1], ["/s/e7.mp4", -1]]
     # Claimed, so no alert sound, even where nothing can move.
     assert seen["down"] and seen["right"] and seen["up"]
     assert seen["upAtTop"] and seen["whileBusy"]
     assert seen["letter"] is False
-    assert 'tabindex="0"' in seen["html"] and 'data-path="/b/e7.mp4"' in seen["html"]
-
-
-def test_a_video_that_was_never_picked_is_not_removed(bridge, two_videos):
-    assert bridge.remove_picked_video(str(two_videos[0]))["removed"] is False
-
-
-def test_a_video_is_not_removed_while_a_job_runs(bridge, two_videos):
-    pick(bridge, *two_videos)
-    HeldJob(bridge)
-
-    refused = bridge.remove_picked_video(str(two_videos[0]))
-
-    assert refused["removed"] is False
-    assert len(bridge._picked) == 2
-
-
-def test_a_folder_scanned_after_a_set_of_videos_owns_the_cast(picking, two_videos, tmp_path):
-    """One cast, so whichever view scanned last holds it -- and says so,
-    or the other view would draw people Python no longer has."""
-    pick(picking, *two_videos)
-    picking.start_videos_scan("live", 0.5)
-
-    picking._folder_worker(tmp_path, ScanSettings.for_mode("live"))
-
-    assert picking.window.emitted("onFolderScanned")["source"] == "folder"
-    assert picking._cast_source == "folder"
-    # The videos are still picked, and no longer scanned.
-    assert [v["scanned"] for v in picking._picked_payload()["picked"]] == [False, False]
-
-
-def test_a_set_of_videos_exports_one_reel_across_them(picking, two_videos, monkeypatch, tmp_path):
-    cut = []
-
-    def fake_export(folder, person, output, plans=None, **kwargs):
-        cut.append((len(plans), output))
-        return None, []
-
-    monkeypatch.setattr(web, "export_cast", fake_export)
-    pick(picking, *two_videos)
-    picking.start_videos_scan("live", 0.5)
-    picking.select_cast_person(0, "")
-
-    assert picking.start_folder_export(str(tmp_path), "reel.mp4", "libx264", "High")[
-        "started"
-    ] is True
-
-    assert cut[0][0] == 2
-    assert cut[0][1] == tmp_path / "reel.mp4"
+    assert 'tabindex="0"' in seen["html"] and 'data-path="/s/e7.mp4"' in seen["html"]
 
 
 # ------------------------------------------------------ folder corrections

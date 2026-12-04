@@ -55,7 +55,7 @@
 
   .toolbar {
     display: grid;
-    grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr) minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 2.4fr) minmax(0, 1fr) auto;
     gap: 12px;
     padding: 14px;
     background: var(--surface);
@@ -377,6 +377,24 @@
   .tabs .tab .close:hover { color: var(--signal); }
   .tabs .tab button:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
 
+  /* ------------------------------------------ what kind of footage it is */
+  /* Asked when Scan is pressed (#73), rather than set in the toolbar and
+     forgotten: the wrong one finds faces that are not there. */
+  .askType { border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); color: var(--ink); padding: 18px 20px 16px; max-width: 26rem; width: calc(100% - 32px); }
+  .askType::backdrop { background: rgba(0, 0, 0, .55); }
+  .askType h3 { margin: 0 0 4px; font-size: 1.05rem; font-weight: 500; }
+  .askType p { margin: 0 0 14px; font-size: .8rem; color: var(--muted); }
+  .askType .types { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .askType { box-sizing: border-box; overflow: hidden; }
+  .askType .types button { display: grid; gap: 3px; align-content: start; height: auto; min-width: 0; white-space: normal; text-align: left; padding: 10px 12px; border: 1px solid var(--rule); border-radius: 4px; background: var(--sunk); color: var(--ink); font-size: .9rem; line-height: 1.25; }
+  .askType .types button span { font-family: var(--mono); font-size: .6rem; line-height: 1.35; color: var(--faint); white-space: normal; overflow-wrap: anywhere; }
+  .askType .types button.last { border-color: var(--accent); }
+  .askType .types button:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .askType .foot { display: flex; justify-content: flex-end; margin-top: 12px; }
+  /* Which kind's settings the Advanced panel is showing. */
+  .advanced .which { display: flex; align-items: center; gap: 10px; font-size: .78rem; color: var(--muted); }
+  .advanced .which .seg { margin-left: 0; }
+
   /* A name offered from earlier videos: a question until someone answers. */
   .suggested { font-style: italic; color: var(--signal); font-weight: 500; }
   .suggest { margin-top: 10px; padding: 9px 10px; border: 1px dashed var(--signal); border-radius: 5px; font-size: .76rem; color: var(--muted); }
@@ -573,7 +591,6 @@
         <span id="sourceLabel">Source video</span>
         <span class="seg" id="viewSeg" role="group" aria-label="What to scan">
           <button type="button" data-view="video" aria-pressed="true">Video</button>
-          <button type="button" data-view="videos" aria-pressed="false">Videos</button>
           <button type="button" data-view="folder" aria-pressed="false">Folder</button>
         </span>
       </div>
@@ -584,15 +601,9 @@
     </div>
     <div class="field">
       <div class="labelrow">
-        <span><label for="mode">Content type</label></span>
-        <button type="button" class="ghost advanced-toggle" id="libraryBtn" aria-expanded="false" aria-controls="library" title="Everyone you have named, across every video">People</button>
-      </div>
-      <select id="mode"></select>
-    </div>
-    <div class="field">
-      <div class="labelrow">
         <span><label for="interval">Sampling</label></span>
-        <button type="button" class="ghost advanced-toggle" id="advancedBtn" aria-expanded="false" aria-controls="advanced">Advanced</button>
+        <button type="button" class="ghost advanced-toggle" id="libraryBtn" aria-expanded="false" aria-controls="library" title="Everyone you have named, across every video">People</button>
+        <button type="button" class="ghost advanced-toggle" id="advancedBtn" aria-expanded="false" aria-controls="advanced" style="margin-left: 0">Advanced</button>
       </div>
       <select id="interval"></select>
     </div>
@@ -602,9 +613,17 @@
     </div>
   </div>
 
-  <!-- The videos picked one by one, in the videos view: which they are,
-       which have been scanned, and an x to take one out of the set. -->
+  <!-- A scanned folder's videos, in the order its reel joins them, with
+       arrows to change it. -->
   <div class="picks" id="picks" hidden></div>
+
+  <!-- Animation or live action: asked each time Scan is pressed. -->
+  <dialog class="askType" id="askType" aria-labelledby="askTypeTitle">
+    <h3 id="askTypeTitle">Animation or live action?</h3>
+    <p id="askTypeWhat"></p>
+    <div class="types" id="askTypes"></div>
+    <div class="foot"><button type="button" class="ghost" id="askTypeCancel">Cancel</button></div>
+  </dialog>
 
   <!-- The three settings that change most what a scan finds, for the
        content type chosen, in the words of what they do. -->
@@ -759,17 +778,17 @@
   const RING = '<svg class="ring" viewBox="-14 -14 188 238" preserveAspectRatio="none" aria-hidden="true" focusable="false"><path pathLength="1" d="M 26 10 C 84 -10, 162 2, 170 94 C 176 164, 128 220, 78 222 C 18 224, -10 158, -4 100 C 2 38, 46 -4, 118 -2"/><path class="second" pathLength="1" d="M 118 -2 C 54 -8, 2 44, -2 106 C -6 162, 26 218, 82 220 C 134 218, 178 158, 168 90 C 160 20, 96 -8, 36 8"/></svg>';
   const clock = (s) => Math.floor(s/60) + ":" + String(Math.round(s%60)).padStart(2,"0");
 
-  // `drawn.folder` is the cast on screen, from a folder or from videos
-  // picked one by one; `castSource` says which, because Python holds one
-  // cast and scanning in either view replaces the other's.
+  // `drawn.folder` is the folder's cast on screen. `videos` are what the
+  // video view's next Scan scans -- one video or several (#73) -- and
+  // `inSet` a scanned folder's videos in the order its reel joins them.
+  // `lastType` is the last answer to "animation or live action?", and
+  // `tuningMode` the kind whose settings the Advanced panel shows.
   // `queue` is the jobs lined up as Python last listed them, and `running`
   // the id of the one in front: what says whether the window is locked, and
   // whether a job taking the queue is a new one to announce.
-  let state = { video: "", folder: "", picked: [], castSource: "folder", adding: false, view: "video", people: [], selected: [], busy: null, queue: [], running: 0, previewToken: 0, pack: "", planFoot: "", drawn: { video: null, folder: null }, tabs: [], tabProgress: {} };
+  let state = { video: "", videos: [], folder: "", inSet: [], lastType: "live", tuningMode: "live", view: "video", people: [], selected: [], busy: null, queue: [], running: 0, previewToken: 0, pack: "", planFoot: "", drawn: { video: null, folder: null }, tabs: [], tabProgress: {} };
 
-  // Whether the view showing is one of the two that draw a cast of several
-  // videos. Everything about a cast -- the cards, the corrections, the
-  // reel -- is the same in both.
+  // Whether the view showing draws a cast of several videos: the folder's.
   const castView = () => state.view !== "video";
 
   const setBar = (fraction) => { $("barFill").style.width = (fraction*100).toFixed(1) + "%"; };
@@ -789,8 +808,9 @@
     $("videoPath").textContent = s.video || "No video chosen";
     if (!s.video) $("videoPath").innerHTML = '<span class="dim">No video chosen</span>';
 
-    $("mode").innerHTML = s.modes.map(m =>
-      `<option value="${m.id}" ${m.id===s.mode?"selected":""}>${m.label}</option>`).join("");
+    state.modes = s.modes;
+    state.lastType = state.tuningMode = s.mode;
+    if (s.video) state.videos = [s.video];
     $("interval").innerHTML = s.intervals.map(i =>
       `<option value="${i}" ${i===s.interval?"selected":""}>Every ${i}s</option>`).join("");
     $("enc").innerHTML = s.encoders.map(e =>
@@ -810,19 +830,18 @@
 
   // The source box and the gallery follow the switch. Each view keeps what
   // it last drew, so flicking between them does not lose a scan.
-  const SOURCE_LABEL = { video: "Source video", videos: "Videos chosen", folder: "Folder of videos" };
-  const NOTHING_CHOSEN = { video: "No video chosen", videos: "No videos chosen", folder: "No folder chosen" };
+  const SOURCE_LABEL = { video: "Source video", folder: "Folder of videos" };
+  const NOTHING_CHOSEN = { video: "No video chosen", folder: "No folder chosen" };
+  const fileName = (path) => (path || "").split(/[\\/]/).pop();
 
+  // The video view names what its next Scan scans: one video by its path,
+  // several by how many and which.
   function showSource() {
-    const summary = state.picked.length
-      ? state.picked.length + (state.picked.length === 1 ? " video" : " videos") +
-        " — " + state.picked.map(v => v.name).join(", ")
-      : "";
-    const path = state.view === "folder" ? state.folder : state.view === "videos" ? summary : state.video;
-    $("sourceLabel").textContent = SOURCE_LABEL[state.view];
-    // "Add..." rather than "Choose": the dialog adds to the set rather
-    // than replacing what is in it.
-    $("chooseVideo").textContent = state.view === "videos" ? "Add…" : "Choose";
+    const several = state.view === "video" && state.videos.length > 1;
+    const path = state.view === "folder" ? state.folder
+      : several ? state.videos.length + " videos — " + state.videos.map(fileName).join(", ")
+      : state.video;
+    $("sourceLabel").textContent = several ? "Source videos" : SOURCE_LABEL[state.view];
     if (path) $("videoPath").textContent = path;
     else $("videoPath").innerHTML = '<span class="dim">' + NOTHING_CHOSEN[state.view] + "</span>";
     drawPicks();
@@ -836,11 +855,8 @@
     showSource();
     drawTabs();
     $("galleryTitle").textContent =
-      view === "folder" ? "Who's in this folder" : view === "videos" ? "Who's in these videos" : "Who's in this video";
-    // A cast belongs to the view that scanned it, so the other cast view
-    // starts empty rather than showing people Python no longer holds.
-    const drawn = view === "video" ? state.drawn.video
-      : state.castSource === view ? state.drawn.folder : null;
+      view === "folder" ? "Who's in this folder" : "Who's in this video";
+    const drawn = view === "video" ? state.drawn.video : state.drawn.folder;
     closeCuts();
     $("question").hidden = true;
     $("unassigned").hidden = true;
@@ -864,61 +880,55 @@
       if (r.path) { state.folder = r.path; showSource(); }
       return;
     }
-    if (state.view === "videos") { await addVideos(); return; }
+    // One video or several, each scanned into a tab of its own. Choosing
+    // again replaces the list rather than adding to it.
     const r = await pywebview.api.choose_video();
-    if (r.path) { state.video = r.path; showSource(); }
+    if (r.paths && r.paths.length) {
+      state.videos = r.paths;
+      state.video = r.paths[0];
+      showSource();
+    }
   });
 
-  // ------------------------------------------- the videos picked by hand
+  // ----------------------------------- the order a folder's reel joins in
   //
-  // A set of videos chosen one at a time, from wherever each lives. It is
-  // the folder view's machinery with the folder left out: the same scans,
-  // the same cast across them, the same reel. The list below the toolbar
-  // is the set, and it can be added to and taken from after it has been
-  // scanned -- adding scans the new video alone, removing takes its cards
-  // out of the cast.
+  // A scanned folder's videos, numbered, under the toolbar: the number is
+  // the video's place in a reel or scene pack cut across them, and the
+  // arrows change it (#54, moved here from the videos view in #73).
 
   function drawPicks() {
     const box = $("picks");
-    box.hidden = state.view !== "videos";
+    box.hidden = state.view !== "folder" || !state.inSet.length;
     if (box.hidden) return;
-    if (!state.picked.length) {
-      box.innerHTML = '<p class="empty">Press <b>Add…</b> to choose videos. They can come from different folders — episodes 3, 7 and 12 of a show kept in three places are one set.</p>';
-      return;
-    }
-    // Numbered, because the number is the order the reel joins them in --
-    // and the arrows beside it are how that order is chosen.
-    const last = state.picked.length - 1;
-    box.innerHTML = '<span class="lead">In the set</span>' + state.picked.map((v, i) => `
-      <span class="pick${v.scanned ? "" : " waiting"}" title="${esc(v.path)}" tabindex="0"
-            data-path="${esc(v.path)}" aria-label="${esc(v.name)}, number ${i + 1} of ${state.picked.length}. Arrow keys move it.">
+    const last = state.inSet.length - 1;
+    box.innerHTML = '<span class="lead">In the set</span>' + state.inSet.map((v, i) => `
+      <span class="pick" title="${esc(v.path)}" tabindex="0"
+            data-path="${esc(v.path)}" aria-label="${esc(v.name)}, number ${i + 1} of ${state.inSet.length}. Arrow keys move it.">
         <span class="order">${i + 1}</span>
         <span class="what">
           <b>${esc(v.name)}</b>
-          <span>${esc(v.folder)}${v.scanned ? "" : " · not scanned yet"}</span>
+          <span>${esc(v.folder)}</span>
         </span>
         <button type="button" data-move="${esc(v.path)}" data-dir="-1" title="Play ${esc(v.name)} earlier"
                 aria-label="Play ${esc(v.name)} earlier" ${state.busy || i === 0 ? "disabled" : ""}>&uarr;</button>
         <button type="button" data-move="${esc(v.path)}" data-dir="1" title="Play ${esc(v.name)} later"
                 aria-label="Play ${esc(v.name)} later" ${state.busy || i === last ? "disabled" : ""}>&darr;</button>
-        <button type="button" data-remove="${esc(v.path)}" title="Take ${esc(v.name)} out of the set"
-                aria-label="Take ${esc(v.name)} out of the set" ${state.busy ? "disabled" : ""}>&times;</button>
       </span>`).join("") +
-      (state.picked.length > 1
+      (state.inSet.length > 1
         ? '<span class="hint">Joined in this order — use ↑ ↓, or the arrow keys, to change it</span>'
         : "");
   }
 
-  function takePicked(r) {
-    state.picked = r.picked || [];
-    showSource();
+  function takeSet(r) {
+    state.inSet = r.inSet || [];
+    drawPicks();
   }
 
   // The set's order is the order a reel or a scene pack joins the videos
   // in, so moving one redraws what the rail says the export would cut.
   async function movePicked(path, direction) {
-    const r = await pywebview.api.move_picked_video(path, direction);
-    if (r.picked) takePicked(r);
+    const r = await pywebview.api.move_folder_video(path, direction);
+    if (r.inSet) takeSet(r);
     // Redrawing the list drops the focus; put it back on the video that
     // moved, so the next arrow key moves it again.
     focusPick(path);
@@ -929,19 +939,6 @@
       if (r.chosen) showCastChoice(r.chosen);
     }
     status("<b>" + esc(r.note || "Moved it.") + "</b>");
-  }
-
-  async function addVideos() {
-    // Cleared by `idle`, which every end of a job calls: a video whose
-    // scan was kept comes back before this returns, and going busy after
-    // that would leave the window saying Cancel with nothing to cancel.
-    state.adding = true;
-    const r = await pywebview.api.choose_videos();
-    takePicked(r);
-    // Added to a set already on screen: only the new videos are scanned,
-    // and their people join the cast when they are.
-    if (r.scanning && state.adding) { busy("scan"); status("<b>Scanning what was added…</b>"); }
-    state.adding = false;
   }
 
   function focusPick(path) {
@@ -962,29 +959,16 @@
     if (!pick) return;
     e.preventDefault();
     if (state.busy) return;
-    const at = state.picked.findIndex((v) => v.path === pick.dataset.path);
+    const at = state.inSet.findIndex((v) => v.path === pick.dataset.path);
     // Already first or last: nothing to ask Python for.
-    if (at < 0 || at + direction < 0 || at + direction >= state.picked.length) return;
+    if (at < 0 || at + direction < 0 || at + direction >= state.inSet.length) return;
     await movePicked(pick.dataset.path, direction);
   }
   $("picks").addEventListener("keydown", onPicksKey);
 
   $("picks").addEventListener("click", async (e) => {
     const mover = e.target.closest("button[data-move]");
-    if (mover) { await movePicked(mover.dataset.move, Number(mover.dataset.dir)); return; }
-    const button = e.target.closest("button[data-remove]");
-    if (!button) return;
-    const r = await pywebview.api.remove_picked_video(button.dataset.remove);
-    if (r.picked) takePicked(r);
-    if (!r.removed) { if (r.reason) status("<b>" + esc(r.reason) + "</b>"); return; }
-    if (r.people) {
-      state.drawn.folder = r;
-      drawCast(r);
-      status("<b>" + esc(r.note) + "</b> " + r.people.length + " people across " +
-        r.videoCount + " video" + (r.videoCount === 1 ? "" : "s") + " now.");
-      return;
-    }
-    status("<b>Took " + esc(button.dataset.remove.split("/").pop()) + " out of the set.</b>");
+    if (mover) await movePicked(mover.dataset.move, Number(mover.dataset.dir));
   });
 
   $("chooseFolder").addEventListener("click", async () => {
@@ -992,15 +976,17 @@
     if (r.path) $("folder").textContent = r.path;
   });
 
-  $("mode").addEventListener("change", async (e) => {
-    const r = await pywebview.api.set_mode(e.target.value);
-    status("<b>" + r.status + "</b>");
-    drawTuning(r.tuning);
-  });
+  // The Advanced panel's own switch: which kind's settings it shows. The
+  // toolbar no longer says (#73) -- each Scan asks instead.
+  async function showTuningFor(mode) {
+    const r = await pywebview.api.set_mode(mode);
+    state.tuningMode = mode;
+    if (r.tuning) drawTuning(r.tuning);
+  }
 
   // ------------------------------------------------------------ advanced
 
-  const modeName = () => $("mode").selectedOptions[0] ? $("mode").selectedOptions[0].textContent : "this mode";
+  const modeName = () => ((state.modes || []).find(m => m.id === state.tuningMode) || { label: "this kind" }).label;
 
   function shown(row, value) {
     if (value === null || value === undefined) return "Automatic";
@@ -1012,7 +998,12 @@
     state.tuning = rows;
     const changed = rows.filter(r => r.changed).length;
     $("advancedBtn").innerHTML = "Advanced" + (changed ? ' <span class="changed">· ' + changed + "</span>" : "");
-    $("advanced").innerHTML = rows.map(r => `
+    const kinds = (state.modes || []).map(m =>
+      `<button type="button" data-tuning="${m.id}" aria-pressed="${m.id === state.tuningMode}">${esc(m.label)}</button>`).join("");
+    $("advanced").innerHTML = `
+      <div class="which">Settings for
+        <span class="seg" role="group" aria-label="Settings for">${kinds}</span>
+      </div>` + rows.map(r => `
       <div class="knob" data-key="${r.key}">
         <label class="name" for="tune-${r.key}">${esc(r.label)} <span>${esc(r.explains)}</span></label>
         <input type="range" id="tune-${r.key}" min="${r.min}" max="${r.max}" step="${r.step}"
@@ -1053,6 +1044,8 @@
   });
 
   $("advanced").addEventListener("click", async (e) => {
+    const kind = e.target.closest("button[data-tuning]");
+    if (kind) { if (kind.dataset.tuning !== state.tuningMode) await showTuningFor(kind.dataset.tuning); return; }
     const one = e.target.closest("button[data-reset]");
     const all = e.target.closest("#tuneReset");
     if (!one && !all) return;
@@ -1066,27 +1059,91 @@
   // back with it, so the list below the bar is drawn before the first
   // event about the new job arrives.
   $("actionBtn").addEventListener("click", async () => {
-    const r = state.view === "folder"
-      ? await pywebview.api.start_folder_scan(state.folder, $("mode").value, Number($("interval").value))
-      : state.view === "videos"
-      ? await pywebview.api.start_videos_scan($("mode").value, Number($("interval").value))
-      : await pywebview.api.start_scan(state.video, $("mode").value, Number($("interval").value));
+    const folder = state.view === "folder";
+    if (folder ? !state.folder : !state.videos.length) {
+      status("<b>" + (folder ? "Choose a folder first." : "Choose a video first.") + "</b>");
+      return;
+    }
+    const names = state.videos.map(fileName);
+    const kind = await askType(
+      folder ? "For every video in " + fileName(state.folder) + "."
+        : names.length > 1 ? "For all " + names.length + " videos: " + names.join(", ") + "."
+        : "For " + names[0] + ".");
+    if (!kind) return;
+    state.lastType = kind;
+    // The Advanced panel shows the settings this scan is about to use.
+    if (kind !== state.tuningMode) showTuningFor(kind);
+    const interval = Number($("interval").value);
+    const r = folder
+      ? await pywebview.api.start_folder_scan(state.folder, kind, interval)
+      : await pywebview.api.start_scans(state.videos, kind, interval);
     if (r.queue) drawQueue(r);
     if (!r.started && r.reason) status("<b>" + esc(r.reason) + "</b>");
-    if (r.started && r.tabs) {
-      state.tabs = r.tabs;
-      drawTabs();
-      // Another video gets a tab of its own and leaves the cards on screen
-      // alone, so the source box goes back to saying whose cards they are.
-      const showing = state.tabs.find(t => t.active);
-      if (showing && showing.path !== state.video) {
-        const queued = state.video.split(/[\\/]/).pop();
-        state.video = showing.path;
-        showSource();
-        status("<b>" + esc(queued) + " is in the queue.</b> Its cards go in a tab of their own.");
-      }
+    if (!r.started || !r.tabs) return;
+    state.tabs = r.tabs;
+    drawTabs();
+    // Each video gets a tab of its own and leaves the cards on screen
+    // alone, so the source box goes back to saying whose cards they are.
+    const showing = state.tabs.find(t => t.active);
+    const elsewhere = showing && (names.length > 1 || showing.path !== state.videos[0]);
+    if (elsewhere) {
+      state.video = showing.path;
+      state.videos = [showing.path];
+      showSource();
     }
+    if (r.note) status("<b>" + esc(r.note) + "</b>");
+    else if (elsewhere) status("<b>" + (r.queued === 1 ? esc(names[0]) + " is" : r.queued + " videos are") +
+      " in the queue.</b> " + (r.queued === 1 ? "Its cards go" : "Each one's cards go") + " in a tab of their own.");
   });
+
+  // ------------------------------------------- animation or live action?
+  //
+  // Asked each time Scan is pressed (#73), for everything that press scans,
+  // with the last answer ready for Enter. Says so when a kind's face model
+  // has still to be downloaded. Resolves to the kind, or null for Cancel.
+  async function askType(what) {
+    const box = $("askType");
+    let types = (state.modes || []).map(m => ({ id: m.id, label: m.label, ready: true, needs: null }));
+    try { types = (await pywebview.api.scan_types()).types || types; } catch (error) { /* keep the list */ }
+    $("askTypeWhat").textContent = what;
+    $("askTypes").innerHTML = types.map(t => `
+      <button type="button" data-type="${t.id}" class="${t.id === state.lastType ? "last" : ""}">
+        ${esc(t.label)}<span>${!t.ready ? esc(t.needs || "Needs a download first") : t.id === state.lastType ? "Your last answer" : "&nbsp;"}</span>
+      </button>`).join("");
+    return new Promise((resolve) => {
+      const done = (answer) => {
+        box.removeEventListener("click", onClick);
+        box.removeEventListener("keydown", onKey);
+        box.removeEventListener("cancel", onCancel);
+        if (box.open) box.close();
+        resolve(answer);
+      };
+      const onClick = (e) => {
+        const chosen = e.target.closest("button[data-type]");
+        if (chosen) done(chosen.dataset.type);
+        else if (e.target.closest("#askTypeCancel")) done(null);
+      };
+      // The arrow keys move between the two, and are claimed either way:
+      // a key nothing takes makes macOS sound its alert.
+      const onKey = (e) => {
+        if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+        e.preventDefault();
+        const buttons = [...box.querySelectorAll("button[data-type]")];
+        const at = buttons.indexOf(document.activeElement);
+        const step = e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1;
+        const next = buttons[(Math.max(at, 0) + step + buttons.length) % buttons.length];
+        if (next) next.focus();
+      };
+      // Escape.
+      const onCancel = (e) => { e.preventDefault(); done(null); };
+      box.addEventListener("click", onClick);
+      box.addEventListener("keydown", onKey);
+      box.addEventListener("cancel", onCancel);
+      box.showModal();
+      const ready = box.querySelector("button.last") || box.querySelector("button[data-type]");
+      if (ready) ready.focus();
+    });
+  }
 
   $("exportBtn").addEventListener("click", async () => {
     const start = castView() ? pywebview.api.start_folder_export : pywebview.api.start_export;
@@ -1116,7 +1173,6 @@
     // last job has gone.
     if (state.queue.length) return;
     state.busy = null;
-    state.adding = false;
     $("exportBtn").disabled = !state.selected.length;
     if (state.tuning) drawTuning(state.tuning);
     document.querySelectorAll(LOCKED).forEach(b => b.disabled = false);
@@ -1199,7 +1255,7 @@
   window.onExportProgress = (d) => { setBar(d.fraction); $("statusTime").textContent = d.done + " / " + d.total; };
   window.onScanCancelled = () => { idle(); setBar(0); status("<b>Scan cancelled.</b>"); };
   window.onExportCancelled = () => { idle(); setBar(0); status("<b>Export cancelled.</b> No partial file was left behind."); };
-  window.onRelocated = (d) => { state.video = d.path; showSource(); };
+  window.onRelocated = (d) => { state.video = d.path; state.videos = [d.path]; showSource(); };
   window.onFailed = (d) => { idle(); setBar(0); status("<b>" + d.title + ".</b> " + d.detail); };
   window.onExported = (d) => {
     idle(); setBar(1);
@@ -1285,7 +1341,7 @@
       : t.state === "waiting" ? (people ? people + " · waiting" : "waiting")
       : people;
     return `<span class="tab${t.active ? " on" : ""}">
-        <button type="button" class="open" data-tab="${esc(t.path)}" aria-current="${t.active}" title="${esc(t.path)}">
+        <button type="button" class="open" data-tab="${esc(t.path)}" aria-current="${t.active}" title="${esc(t.path)}${t.type ? " — " + esc(t.type.toLowerCase()) : ""}">
           <b>${name}</b><span class="count" data-count="${esc(t.path)}">${count}</span>${t.fresh ? '<span class="dot" title="Scanned while you were on another tab"></span>' : ""}
         </button>
         <button type="button" class="close" data-close="${esc(t.path)}" title="Close ${name}" aria-label="Close ${name}">&times;</button>
@@ -1316,7 +1372,7 @@
     state.tabs = r.tabs || [];
     drawTabs();
     state.drawn.video = r.video;
-    if (r.path) state.video = r.path;
+    if (r.path) { state.video = r.path; state.videos = [r.path]; }
     if (state.view !== "video") return;
     showSource();
     if (r.filename) $("fname").value = r.filename;
@@ -1778,11 +1834,6 @@
     castScanned(d, "Folder scanned.");
   };
 
-  // The same cast, from videos picked one by one rather than a folder.
-  window.onVideosScanned = (d) => {
-    castScanned(d, "Videos scanned.");
-  };
-
   function castScanned(d, headline) {
     takeFormat(d.format);
     idle();
@@ -1791,26 +1842,10 @@
     status("<b>" + headline + "</b> " + d.people.length + " people across " +
       d.videoCount + " video" + (d.videoCount === 1 ? "" : "s") +
       (d.questions.length ? ", " + d.questions.length + " to check." : "."));
-    state.castSource = d.source;
-    takePicked(d);
+    takeSet(d);
     state.drawn.folder = d;
     drawCast(d);
   }
-
-  // A video added to a set already on screen: it alone was scanned, and
-  // its people have joined the people who were there.
-  window.onVideosAdded = (d) => {
-    idle();
-    setBar(1);
-    $("statusTime").textContent = "";
-    takePicked(d);
-    state.drawn.folder = d;
-    drawCast(d);
-    if (d.chosen) showCastChoice(d.chosen);
-    status("<b>Added " + d.added.map(esc).join(", ") + ".</b> " + d.people.length +
-      " people across " + d.videoCount + " video" + (d.videoCount === 1 ? "" : "s") +
-      (d.questions.length ? ", " + d.questions.length + " to check." : "."));
-  };
 
   function drawCast(d) {
     state.people = d.people;
