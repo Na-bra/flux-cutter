@@ -79,6 +79,29 @@ class GroupingDefaults:
 
 
 @dataclass(frozen=True)
+class NamingDefaults:
+    """When a name from an earlier video goes on a card by itself (#77).
+
+    Points on the embedding model's similarity scale, like the grouping
+    thresholds, so per mode. Below `automatic` a match is only offered as
+    "Name?", with the mode's similarity floor as the lowest offer.
+    """
+
+    # A card is named when it is a named person's best card by at least
+    # this much, and no other named person comes close to it.
+    automatic: float
+    # Once a name is on a card in a video, the video's other cards that
+    # look like that person this much are offered it as "Name?": the
+    # same character split over two cards, one merge from one card.
+    same_person: float
+    # Nor is a card named by itself when its faces are typically smaller
+    # than this share of the frame's height: on the animated episodes the
+    # two cards a name went wrongly to held faces 7-8% of the frame high,
+    # and every card named rightly 18% or more (#77).
+    min_face_share: float = 0.10
+
+
+@dataclass(frozen=True)
 class ModeSpec:
     """One content mode: what it is called, what it loads, how it is tuned."""
 
@@ -90,6 +113,7 @@ class ModeSpec:
     embedder_model: ModelSpec
     detection: DetectionDefaults
     grouping: GroupingDefaults
+    naming: NamingDefaults
     # Imported lazily inside the factories: animation pulls in onnxruntime,
     # and a user who only ever runs live action should not need it installed
     # -- nor should importing this module cost the load of either backend.
@@ -169,6 +193,13 @@ MODES: dict[str, ModeSpec] = {
             cooccurrence_similarity_ceiling=0.50,
             margin_threshold=0.0,
         ),
+        # Measured on test_4 and test_5, two episodes with the same two
+        # leads (#77): their main cards score 0.930 and 0.883 against each
+        # other, and the closest two different people get in all three of
+        # test_3-5 is 0.341. 0.60 sits in the middle of that gap. A dark
+        # second card of one lead scored 0.396, so a card split off a
+        # named person is offered down to the floor.
+        naming=NamingDefaults(automatic=0.60, same_person=0.35),
         build_detector=_live_detector,
         build_embedder=_live_embedder,
     ),
@@ -240,6 +271,15 @@ MODES: dict[str, ModeSpec] = {
             # little, since grouping puts the pieces back together.
             track_split_threshold=0.66,
         ),
+        # Measured on five pairs of animated episodes (animation2, 5-9;
+        # #77), naming each character's biggest card in one and opening the
+        # next: 23 cards are named by themselves and 22 are right (four of
+        # those only look wrong because the episodes' labels call one
+        # character by two names). The wrong one came from a card in
+        # animation6 that mixes two characters. A character's split-off
+        # cards score 0.83-0.95 against them and other characters' cards
+        # reach 0.86, so "Name?" on a split card starts at 0.85.
+        naming=NamingDefaults(automatic=0.90, same_person=0.85),
         build_detector=_anime_detector,
         build_embedder=_anime_embedder,
         extra_requirements=("onnxruntime",),

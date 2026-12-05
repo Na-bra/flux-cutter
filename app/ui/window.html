@@ -1321,13 +1321,23 @@
       (d.reused
         ? "<b>Reused an earlier scan.</b> " + Math.round(d.originalSeconds) + "s of work skipped \u2014 "
         : "<b>Scan complete.</b> ") +
-      d.people.length + " people in " + d.frames + " sampled frames."
+      d.people.length + " people in " + d.frames + " sampled frames." + namedNote(d.named)
     );
     state.drawn.video = d;
     drawPeople(d);
     showScanMeta(d);
     titleGallery();
+    if (d.named && d.named.length) pywebview.api.named_people().then(drawLibrary);
   };
+
+  // Names from other videos that went on cards by themselves (#77), said
+  // once so a name nobody typed here is not a surprise.
+  function namedNote(names) {
+    if (!names || !names.length) return "";
+    const listed = names.length === 1 ? names[0]
+      : names.slice(0, -1).join(", ") + " and " + names[names.length - 1];
+    return " <b>Named " + esc(listed) + ", as in your other videos.</b>";
+  }
 
   // The heading names the video on screen -- "Who's in ep2.mp4" -- since
   // with a tab per episode the cards can look the same from one to the next.
@@ -1433,6 +1443,10 @@
     }
     drawPeople(r.video);
     showScanMeta(r.video);
+    if (r.named && r.named.length) {
+      status(namedNote(r.named).trim());
+      drawLibrary(await pywebview.api.named_people());
+    }
     if (!r.selection) {
       $("foot").textContent = "Choose a person to export.";
       showMaximum(null);

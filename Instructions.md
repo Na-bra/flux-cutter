@@ -5218,3 +5218,72 @@ direction)` is `move_picked_video` over `self._folder.videos` instead of
 remapping (§69). `_set_payload()` (`inSet`) lists the folder's videos in
 order. `onFolderScanned` and every move carry it, and `drawPicks` draws it
 only in the folder view, without the × (a folder's set is the folder).
+
+## 73. Names carry over between videos by themselves (#77)
+
+Designed with the user before any code (5 December); the agreed design is in
+the issue. The user asked for names to carry over between tabs, chose
+"named automatically" over a stronger offer, and saw nothing offered on
+episodes where the character was plainly there.
+
+**Why nothing was offered.** `library.suggest` needs a person's best card to
+beat their *next* card by the margin (0.05), both ways. In animation one
+character is often split over two to four cards that all score about the
+same against their name. On animation5→6 the blond boy's best card scored
+0.971 and his second 0.903, and the goggles girl's 0.970 and 0.924, so
+neither was offered. Duplicate names for one character (the user's own
+"Roman" beside a test name) block it the same way.
+
+**The rule, `library.match`.** Returns `Matches(named, offered)`.
+- *Named*: for each person not on a card in this scan, their best card,
+  when it scores at least `NamingDefaults.automatic`, the card's best person
+  is them, and no other person, including people named in this scan, is
+  within the margin. The person's other cards are not compared.
+- *Offered, split card*: an unnamed card whose best person is already on a
+  card here (by hand or just now), at `same_person` or more, clear of
+  everyone else by the margin.
+- *Offered, otherwise*: `suggest`'s rule among people on no card yet, with
+  the card side compared against everyone.
+- `refused` (position, casefolded name) pairs are scored −∞. `small`
+  positions are never named, but can be offered.
+
+`suggest` is unchanged and still serves the folder view, which only offers.
+
+**Per mode, `NamingDefaults` in app/modes.py.** Animation 0.90 / 0.85; live
+action 0.60 / 0.35 (the floor). `min_face_share` 0.10 in both.
+
+**Measured** with scratch scripts that name each labelled character's
+biggest card in one video and match the next:
+- *Animation*, five pairs (animation5→6, 6→7, 7→8, 8→9, 2→5): 23 cards
+  named, 22 rightly. Four of the 22 look wrong against the labels until
+  you look at the pictures: the labels call one character by two names
+  across episodes ("old_cyborg" / "glasses_kid" / "goggles_young_man",
+  "jaw_device_man" / "smoking_man"). The wrong one comes from animation6's
+  "smoking_man" card, which mixes two characters. Before the size guard
+  there were two more wrong: a card of background faces in animation8 at
+  0.983, and a mixed card in animation7. Their faces are 7–8% of the frame
+  high, against 18% or more for every right one; tiny blurred faces look
+  alike to CCIP.
+- *Live action*, test_4 and test_5 (the same two leads) and test_3 (a
+  different show): both leads named both ways (0.930, 0.883), a dark split
+  card offered (0.396), nothing named or offered across shows (the closest
+  two different people get is 0.341).
+
+**In the window.** `_matches(result, mode)` builds `refused` from
+`library.declined()` and the session's `_declined`, and `small` from
+`worker.small_cards`. `small_cards` opens the file by path for its height
+(the shared `source` descriptor may be mid-export, and two readers of one descriptor break each other; see `VideoSource`); a file it can't
+open is taken as 480 lines high. `_name_known(result, settings)` applies
+`named` through `worker.name_people`, which renames every card and saves
+once, so the kept scan and the library learn the names like any other.
+It runs when a scan arrives (`_scan_worker`, before the tabs lock, for a
+tab on screen or behind) and in `open_tab` once the tab is unstashed,
+unless its video is in the queue. Both report the names: `named` in the
+`onScanned` payload and the `open_tab` answer, and in the status text for a
+tab behind. `_suggestions` shows `named + offered`, so anything not yet
+applied is asked about. `edit_people("rename")` declines the card's old
+name when it is cleared or changed; that's the undo for a wrong automatic
+name.
+
+**Not done.** The folder view's cast is unchanged. The live-action
+figure rests on two actors from one show.

@@ -3,6 +3,7 @@
 One page per change, newest first: what it does, why, what it means for your
 videos and kept scans, the numbers before and after, and how to undo it.
 
+- [2026-12-05 — Names carry over between videos by themselves](2026-12-05-names-carry-over.md)
 - [2026-12-04 — One Video view for one video or several, and the type asked at Scan](2026-12-04-one-video-view.md)
 - [2026-12-04 — FluxCutter is under the MIT License](2026-12-04-mit-license.md)
 - [2026-11-30 — Every video you scan keeps its cards, in a tab of its own](2026-11-30-video-tabs.md)

@@ -1,6 +1,6 @@
 # FluxCutter is under the MIT License
 
-**Status:** on branch `chore/mit-license`, waiting for you to merge.
+**Status:** merged into `main` (#75).
 
 ## What changed
 

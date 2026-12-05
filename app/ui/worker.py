@@ -19,6 +19,7 @@ import threading
 import time
 
 import av
+import numpy as np
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -558,6 +559,60 @@ def apply_edit(
 
     _keep_edited(updated, settings, gallery)
     return updated
+
+
+def name_people(
+    scan_result: "ScanResult", settings: ScanSettings, names: dict[int, str]
+) -> "ScanResult":
+    """Names several cards at once, and keeps the names (#77).
+
+    The same as renaming each in turn with `apply_edit`, written back once.
+
+    Raises:
+        EditError: If a card is not in this scan, or a name cannot be used.
+    """
+    groups = [person.group for person in scan_result.people]
+    for index, name in names.items():
+        groups = rename_group(groups, index, name)
+    gallery = build_identity_gallery(
+        groups,
+        unassigned_count=scan_result.unassigned_count,
+        padding_ratio=settings.padding_ratio,
+        thumbnail_size=CARD_PICTURE_SIZE,
+    )
+    updated = replace(scan_result, people=_people_from(gallery), reused=False)
+    _keep_edited(updated, settings, gallery)
+    return updated
+
+
+# What a frame is taken to be when the video cannot be opened to ask: the
+# smallest size footage is commonly found at, so a guard on face size
+# errs towards holding back.
+ASSUMED_FRAME_HEIGHT = 480
+
+
+def small_cards(scan_result: "ScanResult", share: float) -> set[int]:
+    """Cards whose faces are typically less than `share` of the frame high.
+
+    Opens the file by its path rather than through `source`, which may be
+    in use by an export: two readers of one descriptor break each other.
+    """
+    height = ASSUMED_FRAME_HEIGHT
+    try:
+        with av.open(str(scan_result.video_path)) as container:
+            stream = next(s for s in container.streams if s.type == "video")
+            height = stream.height or height
+    except Exception:
+        pass
+    small = set()
+    for position, person in enumerate(scan_result.people):
+        heights = [
+            o.detection.box.y_max - o.detection.box.y_min
+            for o in person.group.observations
+        ]
+        if heights and float(np.median(heights)) < share * height:
+            small.add(position)
+    return small
 
 
 def _keep_edited(scan_result: "ScanResult", settings: ScanSettings, gallery) -> None:
