@@ -381,10 +381,21 @@ the one failure that would make this unusable.
 every video in the run.
 
 **Names carry over.** Everyone you name is remembered, by face, across every
-video you open — so season 2 knows who you named in season 1. After any
-scan, a card that looks like someone named before shows their name with a
-question mark; choose it and answer **That's them** or **Not them** — a
-"Not them" is kept, so that card is not asked about that name again.
+video you open, so season 2 knows who you named in season 1.
+
+- **Clear matches are named for you.** When a scan arrives or you open a
+  video's tab, a card that is clearly someone named before gets their name,
+  and the status line says so: "Named Jamie and Sam, as in your other
+  videos." This is in the Video view; the Folder view still only offers
+  names.
+- **Less sure matches ask.** The card shows the name with a question mark.
+  Choose it and answer **That's them** or **Not them**. This includes a
+  named person's second card when they've been split over two: say
+  **That's them**, then **Merge**.
+- **Wrong name?** Clear it or rename the card, and that name isn't put on
+  that card again. A **Not them** is kept the same way.
+- **Tiny faces are always asked about.** A card of very small faces, like
+  people in the background, is only offered a name, never given one.
 `batch --person` finds a name the same way when nobody in the folder has
 been given it yet.
 
