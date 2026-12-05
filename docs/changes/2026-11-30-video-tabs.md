@@ -1,6 +1,6 @@
 # Every video you scan keeps its cards, in a tab of its own
 
-**Status:** on branch `claude/issue-71-video-tabs`, waiting for you to merge.
+**Status:** merged into `main` (#72).
 Closes [#71](https://github.com/Na-bra/flux-cutter/issues/71). Built from the
 design agreed on 29 November, before any code was written.
 
