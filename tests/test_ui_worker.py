@@ -29,6 +29,7 @@ from app.ui.worker import (
     Cancelled,
     ExportSettings,
     Person,
+    ScanResult,
     ScanSettings,
     _tracked_frames,
     available_encoders,
@@ -751,3 +752,33 @@ def test_live_action_settings_are_unchanged_so_its_kept_scans_still_match():
     """Only animation's numbers were wrong. Live action's kept scans, and
     every name in them, must still be found under the same key."""
     assert ScanSettings.for_mode("live") == ScanSettings()
+
+
+# ------------------------------------------- names from other videos (#77)
+
+
+def test_several_cards_are_named_at_once_and_kept(footage, scanned):
+    from app.ui.worker import name_people, scan
+
+    first = scan(footage)
+    first.close()
+    named = name_people(first, ScanSettings(), {0: "Jamie"})
+    again = scan(footage)
+    again.close()
+
+    assert named.people[0].name == "Jamie"
+    assert again.people[0].name == "Jamie"
+
+
+def test_a_card_of_small_faces_is_told_apart_from_the_frame_height():
+    """The video cannot be opened here, so a 480-line frame is assumed:
+    80 pixels is a sixth of that, so not small at a tenth, small at a fifth."""
+    from app.ui.worker import small_cards
+
+    result = ScanResult(
+        video_path=Path("/nowhere/episode.mp4"), video_duration=60.0,
+        sample_interval=0.5, people=[person_at(1.0, 2.0)],
+    )
+
+    assert small_cards(result, 0.10) == set()
+    assert small_cards(result, 0.20) == {0}

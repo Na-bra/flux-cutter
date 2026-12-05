@@ -498,3 +498,134 @@ def suggest(
         )
     return sorted(found, key=lambda s: s.card)
 
+
+
+@dataclass(frozen=True)
+class Matches:
+    """What the people library makes of one scan's cards (#77)."""
+
+    # Cards clear enough to be named without asking.
+    named: list[Suggestion]
+    # Cards to offer a name to, as "Name?".
+    offered: list[Suggestion]
+
+
+def match(
+    groups,
+    minimum_similarity: float,
+    automatic: float,
+    same_person: float,
+    margin: float = DEFAULT_MATCH_MARGIN,
+    people: list[KnownPerson] | None = None,
+    refused: set[tuple[int, str]] = frozenset(),
+    small: set[int] = frozenset(),
+) -> Matches:
+    """Which of a scan's cards are somebody named before, and how sure.
+
+    A card is **named** when it is a named person's best card, scores at
+    least `automatic` against them, and no other named person -- including
+    anyone already named in this scan -- comes within `margin` of it.
+    Unlike `suggest`, it need not beat the person's *other* cards: one
+    character is often split over two or three cards that all look like
+    them, and the old margin let none of them be offered at all.
+
+    **Offered** as "Name?":
+      - the person's other cards, once their name is on a card here (by
+        hand or by this), when they score at least `same_person` and the
+        person is clearly theirs -- a split card, one merge from the right
+        one;
+      - otherwise, what `suggest` would offer.
+
+    Args:
+        groups: The scan's cards, in gallery order.
+        minimum_similarity: The mode's floor.
+        automatic: The mode's `NamingDefaults.automatic`.
+        same_person: The mode's `NamingDefaults.same_person`.
+        people: The library to match against; read from disk when omitted.
+        refused: (card position, casefolded name) pairs said not to be
+            them; those are neither named nor offered.
+        small: Positions of cards whose faces are too small to name
+            without asking. Tiny, blurred faces look alike to the
+            animation model: a card of background faces scored 0.983
+            against a named character in another episode. They can still
+            be offered.
+    """
+    cards = []
+    for position, group in enumerate(groups):
+        face = _unit(group.representative_embedding)
+        if face is not None:
+            cards.append((position, face, _space_of(group), group.name))
+    if not cards:
+        return Matches([], [])
+    spaces = {space for _, _, space, _ in cards if space}
+    if people is None:
+        people = [p for p in known() if p.space in spaces]
+    dimension = cards[0][1].shape[0]
+    people = [p for p in people if p.faces.shape[1] == dimension]
+    candidates = [(position, face) for position, face, _, name in cards if not name]
+    if not people or not candidates:
+        return Matches([], [])
+
+    keys = [p.name.casefold() for p in people]
+    taken = {name.casefold() for _, _, _, name in cards if name}
+    faces = np.stack([face for _, face in candidates])
+    # scores[card, person]: the best of that person's faces against the card.
+    scores = np.stack([(faces @ p.faces.T).max(axis=1) for p in people], axis=1)
+    for row, (position, _) in enumerate(candidates):
+        for column, key in enumerate(keys):
+            if (position, key) in refused:
+                scores[row, column] = -np.inf
+
+    def clear_of_others(row: int, column: int) -> bool:
+        others = np.delete(scores[row], column)
+        return not len(others) or scores[row, column] - others.max() >= margin
+
+    named: dict[int, Suggestion] = {}
+    for column, person in enumerate(people):
+        if keys[column] in taken:
+            continue
+        row = int(np.argmax(scores[:, column]))
+        if candidates[row][0] in small:
+            continue
+        if scores[row, column] < automatic or int(np.argmax(scores[row])) != column:
+            continue
+        if not clear_of_others(row, column):
+            continue
+        named[row] = Suggestion(candidates[row][0], person.name, float(scores[row, column]))
+
+    on_a_card = taken | {s.name.casefold() for s in named.values()}
+    offered: dict[int, Suggestion] = {}
+    for row in range(len(candidates)):
+        if row in named:
+            continue
+        column = int(np.argmax(scores[row]))
+        if keys[column] in on_a_card and scores[row, column] >= max(same_person, minimum_similarity):
+            if clear_of_others(row, column):
+                offered[row] = Suggestion(candidates[row][0], people[column].name, float(scores[row, column]))
+
+    # The rest as `suggest` has it, among the names on no card yet.
+    rest = [i for i, key in enumerate(keys) if key not in on_a_card]
+    open_rows = [row for row in range(len(candidates)) if row not in named and row not in offered]
+    if rest and open_rows:
+        sub = scores[np.ix_(open_rows, rest)]
+
+        def clear(values: np.ndarray, best: int) -> bool:
+            if values[best] < minimum_similarity:
+                return False
+            others = np.delete(values, best)
+            return not len(others) or values[best] - others.max() >= margin
+
+        for j, column in enumerate(rest):
+            i = int(np.argmax(sub[:, j]))
+            if not clear(sub[:, j], i):
+                continue
+            row = open_rows[i]
+            # The card's side against everyone, named here or not: a card
+            # that looks more like someone on another card is not offered
+            # a third name.
+            if int(np.argmax(scores[row])) != column or not clear_of_others(row, column):
+                continue
+            offered[row] = Suggestion(candidates[row][0], people[column].name, float(scores[row, column]))
+
+    by_card = lambda found: sorted(found.values(), key=lambda s: s.card)
+    return Matches(by_card(named), by_card(offered))

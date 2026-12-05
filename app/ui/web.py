@@ -45,9 +45,11 @@ from app.ui.worker import (
     export,
     find_shots,
     known_shots,
+    name_people,
     plan_export,
     quality_for,
     scan,
+    small_cards,
     snap_to_cuts,
 )
 from app.faces import library
@@ -217,6 +219,15 @@ def _filename_part(name: str | None) -> str:
     if not name:
         return ""
     return "-".join(name.split()).lower()
+
+
+def _named_note(names: list[str]) -> str:
+    """What the window says when names from other videos went on cards (#77)."""
+    if len(names) == 1:
+        listed = names[0]
+    else:
+        listed = ", ".join(names[:-1]) + " and " + names[-1]
+    return f"Named {listed}, as in your other videos."
 
 
 def _edit_note(operation: str, indexes: list[int], name: str = "") -> str:
@@ -666,7 +677,12 @@ class Bridge:
                 self._active_tab = tab
                 self._unstash(tab)
             tab.fresh = False
-            return self._tab_view()
+            named = []
+            if self._scan_result is not None and not self._busy_with(self._scan_result.video_path):
+                chosen = {p.index for p in self._selected}
+                self._scan_result, named = self._name_known(self._scan_result, self._scan_settings)
+                self._selected = [p for p in self._scan_result.people if p.index in chosen]
+            return {**self._tab_view(), "named": named}
 
     def close_tab(self, video: str, current_filename: str = "") -> dict:
         """Closes a video's tab, and takes its scan out of the queue if it is in it.
@@ -1021,6 +1037,9 @@ class Bridge:
             self._emit("onFailed", {"title": "Scan failed", "detail": str(error)})
             return
 
+        named = []
+        if tab in self._tabs:
+            result, named = self._name_known(result, settings)
         with self._tabs_lock:
             tab.job = None
             if tab not in self._tabs:
@@ -1051,7 +1070,7 @@ class Bridge:
                 # made the file name already in the box look typed by hand,
                 # so it survived and a reel of this video was saved under
                 # the previous one's name.
-                payload = {**self._scan_payload(result), "format": self._format}
+                payload = {**self._scan_payload(result), "format": self._format, "named": named}
         if payload is None:
             people = len(result.people)
             self._emit(
@@ -1059,6 +1078,7 @@ class Bridge:
                 {
                     "text": f"{video_path.name} is scanned: {people} "
                     f"{'person' if people == 1 else 'people'}. Its tab is ready."
+                    + (f" {_named_note(named)}" if named else "")
                 },
             )
         else:
@@ -1103,29 +1123,67 @@ class Bridge:
         self._declined.add((self._card_identity(result, person), name))
         library.decline(name, self._card_key(result, person))
 
+    def _matches(self, result: ScanResult, mode: str) -> library.Matches:
+        """What the people library makes of a scan's cards (#77).
+
+        A card anyone said "not them" to, or whose name was cleared or
+        changed, is neither named nor offered that name again.
+        """
+        spec = get_mode(mode)
+        saved = library.declined()
+        refused = set()
+        for position, person in enumerate(result.people):
+            identity = self._card_identity(result, person)
+            key = self._card_key(result, person)
+            refused.update((position, name) for name, cards in saved.items() if key in cards)
+            refused.update(
+                (position, name.casefold()) for seen, name in self._declined if seen == identity
+            )
+        try:
+            return library.match(
+                [person.group for person in result.people],
+                spec.grouping.similarity_threshold,
+                spec.naming.automatic,
+                spec.naming.same_person,
+                refused=refused,
+                small=small_cards(result, spec.naming.min_face_share),
+            )
+        except Exception:
+            return library.Matches([], [])
+
+    def _name_known(self, result: ScanResult, settings: ScanSettings | None) -> tuple[ScanResult, list[str]]:
+        """Names the cards that are clearly someone named in another video.
+
+        Done when a scan arrives and when a tab is opened, so a name given
+        in one tab is on the right card in the next (#77). Names given
+        this way are saved like any other: the kept scan and the people
+        library both learn them. Returns the scan and the names given.
+        """
+        if settings is None:
+            return result, []
+        named = self._matches(result, settings.mode).named
+        if not named:
+            return result, []
+        try:
+            updated = name_people(result, settings, {s.card: s.name for s in named})
+        except EditError:
+            return result, []
+        return updated, [s.name for s in named]
+
     def _suggestions(self, result: ScanResult) -> dict[int, str]:
         """Names from earlier videos for this scan's unnamed cards, by index.
 
-        From the people library (app/faces/library.py), with the matching
-        rule used everywhere else. A card someone said "not them" to keeps
-        quiet about that name for the rest of the session.
+        Shown as "Name?". Anything the library would name outright is
+        offered here too: it is named for real when the scan arrives or its
+        tab is opened, and asking is the safe thing in between.
         """
         # The mode the cards were made in, which need not be the one the
         # window is set to now: one tab can be animation and the next not.
         mode = self._scan_settings.mode if self._scan_settings is not None else self._mode
-        floor = get_mode(mode).grouping.similarity_threshold
-        try:
-            found = library.suggest([person.group for person in result.people], floor)
-        except Exception:
-            return {}
-        saved = library.declined()
-        names = {}
-        for suggestion in found:
-            person = result.people[suggestion.card]
-            if self._is_declined(result, person, suggestion.name, saved):
-                continue
-            names[person.index] = suggestion.name
-        return names
+        found = self._matches(result, mode)
+        return {
+            result.people[s.card].index: s.name for s in found.named + found.offered
+        }
 
     def decline_suggestion(self, index: int, name: str) -> dict:
         """Says a suggested name is wrong for one card in the video view."""
@@ -1581,6 +1639,7 @@ class Bridge:
             return {"applied": False, "reason": "Choose a person first."}
 
         indexes = [chosen.index for chosen in self._selected]
+        before = self._scan_result
         try:
             updated = apply_edit(
                 self._scan_result,
@@ -1598,6 +1657,12 @@ class Bridge:
         # take the descriptor out from under the export that follows.
         self._scan_result = updated
         if operation == "rename":
+            # A name taken off a card, or changed, is not put back on it
+            # by the next scan or tab (#77): that is how an automatic name
+            # that was wrong is undone.
+            card = next((p for p in before.people if p.index == indexes[0]), None)
+            if card is not None and card.name and card.name.casefold() != (name or "").strip().casefold():
+                self._decline(before, card, card.name)
             # Membership did not change and the gallery kept its order, so
             # the cards stay selected: being deselected by naming somebody
             # would mean re-picking them to export.
