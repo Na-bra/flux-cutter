@@ -5177,6 +5177,13 @@ instead, because no kept scans existed at those settings, and its RSS
 (+620 MB after one 1-minute video) was the models and decoding, not the
 tabs: measure tabs from kept scans.
 
+Animation, measured the same way on 16 December from kept scans at
+`ScanSettings.for_mode("animation")`: +22, +45, +69, +75, +89 and +104 MB
+cumulative (animation2, 5, 6, 7, 8, 9; 807, 1,422, 1,316, 484, 1,013 and
+718 faces). About 17 KB a face against live action's 15 KB, CCIP's 768
+dimensions against ArcFace's 512. Ten half-hour episodes come to about
+170 MB.
+
 ## 72. One Video view for one or more videos; the type asked at Scan (#73)
 
 Designed with the user before any code (4 December); the agreed design is in
