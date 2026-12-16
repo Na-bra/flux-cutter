@@ -5285,5 +5285,16 @@ applied is asked about. `edit_people("rename")` declines the card's old
 name when it is cleared or changed; that's the undo for a wrong automatic
 name.
 
+**Stray faces (16 December).** The user's library held "Jamie", "Bald
+Man" and "Coach" from `tests/test_ui_web.py`, with three-number faces in the
+ArcFace space. On `main`, `suggest` raised on the matmul and `_suggestions`
+swallowed it, so live action offered nothing at all. `known()` now keeps only
+faces of the length most common in their space, and `suggest` filters people
+by dimension as `match` does. `tests/__init__.py` sets `FLUXCUTTER_SCAN_DIR`,
+`FLUXCUTTER_PEOPLE_DIR` and `FLUXCUTTER_SETTINGS_DIR` to a scratch directory
+on import, so nothing imported from `tests` falls back to the real folders
+between tests or outside pytest. The autouse fixture in `conftest.py` still
+gives each test its own.
+
 **Not done.** The folder view's cast is unchanged. The live-action
 figure rests on two actors from one show.

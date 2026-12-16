@@ -407,3 +407,17 @@ def test_a_card_more_like_someone_named_here_is_not_offered_another_name():
     found = matched(groups, [person("Jamie", A), person("Sam", B)])
 
     assert [(s.card, s.name) for s in found.offered] == [(1, "Sam")]
+
+
+def test_a_face_of_the_wrong_length_is_left_out_not_fatal():
+    """Three-number faces from a test once reached a real library, and every
+    live-action suggestion failed on them. Now they are skipped."""
+    library.remember("scan-1", [card(A, "Jamie")])
+    library.remember("scan-2", [card(B, "Sam")])
+    stray = library._read()
+    stray["arcface-w600k-r50\nstray"] = {"name": "Stray", "space": SPACE, "faces": {"x": [1.0, 0.0, 0.0]}}
+    library._write(stray)
+
+    assert [p.name for p in known()] == ["Jamie", "Sam"]
+    found = suggest([card(face(1, 0.05, 0, 0))], FLOOR)
+    assert [s.name for s in found] == ["Jamie"]

@@ -16,6 +16,35 @@ next one clearly enough, so nothing was offered at all. The blond boy scored
 0.97 on his main card in animation6 and 0.90 on his second, so he got
 nothing.
 
+## Why it still didn't carry over when you tried it (16 December)
+
+Two things, neither of them the new rule:
+
+- **The window wasn't running this change.** It runs from the repository
+  folder, which was on `main`. This branch isn't merged yet.
+- **Three made-up people from my tests were in your People list:** "Jamie",
+  "Bald Man" and "Coach". Their faces were three numbers long, where a real
+  live-action face is 512. Comparing a card with them failed, and the window
+  quietly dropped every suggestion for the video. **So since they got in,
+  no name carried over on any live-action video, not even as "Name?".**
+  Animation wasn't affected, which is why Roman and D still showed up.
+
+What I did:
+- Took the three out of your library. The file before that is kept beside
+  it as `people.backup-2026-12-16.json`.
+- The library now leaves out any face of the wrong length instead of
+  failing on it.
+- The tests now point every FluxCutter folder at a scratch directory as
+  soon as they're imported. Before, a test module imported outside pytest,
+  or work left running between two tests, could reach your real folders.
+  I couldn't pin down which of those wrote the three. The full suite now
+  runs without changing your library.
+
+**Sam and Sammy.** You named the younger brother "Sam" in S1E1 and "Sammy"
+in S1E2. As two names, they compete for his card. On S1E3, "Sammy" wins
+narrowly (0.95 against 0.88), so he gets that name. Merge them in **People**
+(**Merge into…**) so he has one name everywhere.
+
 ## What you'll see now
 
 - **Clear matches are named for you** in the Video view, when a scan

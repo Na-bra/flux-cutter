@@ -30,6 +30,7 @@ import base64
 import io
 import json
 import os
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -262,11 +263,25 @@ def known(space: str | None = None) -> list[KnownPerson]:
         _fill_in_pictures()
     except OSError:
         return []
+    entries = list(_read().values())
+    # One embedding space has one length of face. A face of another length
+    # cannot be compared with a card at all -- it made every live-action
+    # suggestion fail, once a test's three-number faces reached a real
+    # library -- so it is left out rather than allowed to break the rest.
+    lengths: dict[str, Counter] = {}
+    for entry in entries:
+        for face in entry.get("faces", {}).values():
+            lengths.setdefault(entry.get("space"), Counter())[len(face)] += 1
+    expected = {key: counts.most_common(1)[0][0] for key, counts in lengths.items()}
     result = []
-    for entry in _read().values():
+    for entry in entries:
         if space is not None and entry.get("space") != space:
             continue
-        faces = [np.asarray(f, dtype=np.float32) for f in entry.get("faces", {}).values()]
+        faces = [
+            np.asarray(f, dtype=np.float32)
+            for f in entry.get("faces", {}).values()
+            if len(f) == expected.get(entry.get("space"))
+        ]
         if not faces:
             continue
         videos = entry.get("videos", {})
@@ -465,6 +480,8 @@ def suggest(
     spaces = {space for _, _, space, _ in cards if space}
     if people is None:
         people = [p for p in known() if p.space in spaces]
+    dimension = cards[0][1].shape[0]
+    people = [p for p in people if p.faces.shape[1] == dimension]
     # A name already on a card in this scan is not suggested again.
     taken = {name.casefold() for _, _, _, name in cards if name}
     people = [p for p in people if p.name.casefold() not in taken]
