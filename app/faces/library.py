@@ -27,9 +27,12 @@ names nothing until someone says yes.
 from __future__ import annotations
 
 import base64
+import functools
 import io
 import json
 import os
+import tempfile
+import threading
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,6 +60,23 @@ def library_dir() -> Path:
 
 def _path() -> Path:
     return library_dir() / "people.json"
+
+
+# One change to the library at a time. The window saves from more than one
+# thread -- a scan arriving on the queue's, a name or a "not them" on the
+# page's -- and each save reads the file, changes it and writes it back, so
+# two at once lost whichever finished first (#77). Re-entrant because a
+# rename saves kept scans, and saving a scan records it here.
+_LOCK = threading.RLock()
+
+
+def _locked(function):
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        with _LOCK:
+            return function(*args, **kwargs)
+
+    return wrapper
 
 
 # A picture per person per video, for the window's People panel: small,
@@ -124,6 +144,7 @@ def _space_of(group) -> str | None:
     )
 
 
+@_locked
 def _ensure() -> None:
     """Fills the library from the kept scans the first time it is used.
 
@@ -143,6 +164,7 @@ def _ensure() -> None:
             remember(entry.path.stem, kept.groups)
 
 
+@_locked
 def _read() -> dict:
     try:
         data = json.loads(_path().read_text(encoding="utf-8"))
@@ -154,16 +176,23 @@ def _read() -> dict:
     return people if isinstance(people, dict) else {}
 
 
+@_locked
 def _write(people: dict) -> None:
     path = _path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(
-        json.dumps({"version": LIBRARY_FORMAT, "people": people}), encoding="utf-8"
-    )
-    os.replace(temporary, path)
+    # A temporary file of its own, so two writers -- the window and the
+    # command line, say -- never share one and leave half of each.
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=".people.", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            out.write(json.dumps({"version": LIBRARY_FORMAT, "people": people}))
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
 
+@_locked
 def remember(scan_key: str, groups, video: str = "") -> None:
     """Records a kept scan's named cards, replacing what it said before.
 
@@ -223,6 +252,7 @@ def _without_empty(people: dict) -> dict:
     return {slot: entry for slot, entry in people.items() if entry.get("faces")}
 
 
+@_locked
 def _fill_in_pictures() -> None:
     """Gives faces saved before pictures were kept a picture, once.
 
@@ -256,6 +286,7 @@ def _fill_in_pictures() -> None:
         _write(people)
 
 
+@_locked
 def known(space: str | None = None) -> list[KnownPerson]:
     """Everyone named so far, in one embedding space or all of them."""
     try:
@@ -303,6 +334,7 @@ def known(space: str | None = None) -> list[KnownPerson]:
     return sorted(result, key=lambda p: p.name.casefold())
 
 
+@_locked
 def forget(name: str, from_scans: bool = False) -> int:
     """Removes a name and every face saved under it. Returns how many went.
 
@@ -331,6 +363,7 @@ def forget(name: str, from_scans: bool = False) -> int:
         return 0
 
 
+@_locked
 def rename(old: str, new: str) -> int:
     """Calls someone by another name, everywhere they were named.
 
@@ -417,6 +450,7 @@ def _rename_in_scans(old: str, new: str | None) -> None:
             scans.save(key, replace(kept, groups=kept.groups))
 
 
+@_locked
 def decline(name: str, card: str) -> None:
     """Remembers that one card is not this person, across sessions.
 
@@ -438,6 +472,7 @@ def decline(name: str, card: str) -> None:
         pass
 
 
+@_locked
 def declined() -> dict[str, set[str]]:
     """Every "not them", as lowercased name -> the cards it was said of."""
     try:
@@ -539,18 +574,30 @@ def match(
 ) -> Matches:
     """Which of a scan's cards are somebody named before, and how sure.
 
-    A card is **named** when it is a named person's best card, scores at
-    least `automatic` against them, and no other named person -- including
-    anyone already named in this scan -- comes within `margin` of it.
-    Unlike `suggest`, it need not beat the person's *other* cards: one
-    character is often split over two or three cards that all look like
-    them, and the old margin let none of them be offered at all.
+    A card is **named** when it is a named person's best card in the
+    whole scan, scores at least `automatic` against them, and no other
+    named person -- including anyone already named in this scan -- comes
+    within `margin` of it. Unlike `suggest`, it need not beat the person's
+    *other* cards: one character is often split over two or three cards
+    that all look like them, and the old margin let none of them be
+    offered at all.
+
+    Only ever on that best card, judged against every card, named or not,
+    and against what the user said before. If the best card carries
+    another name, was said not to be them, is closer to a name refused on
+    it, or holds tiny faces, nobody is named by this: the person's cards
+    are offered instead. Without that, every "no" moved the name to the
+    runner-up -- clearing a wrong name put it on the same wrong person's
+    other card -- and opening a tab a second time named cards the first
+    time had only asked about.
 
     **Offered** as "Name?":
       - the person's other cards, once their name is on a card here (by
         hand or by this), when they score at least `same_person` and the
         person is clearly theirs -- a split card, one merge from the right
         one;
+      - a card of tiny faces that would otherwise have been named, and the
+        person's best card besides it;
       - otherwise, what `suggest` would offer.
 
     Args:
@@ -585,9 +632,17 @@ def match(
 
     keys = [p.name.casefold() for p in people]
     taken = {name.casefold() for _, _, _, name in cards if name}
-    faces = np.stack([face for _, face in candidates])
-    # scores[card, person]: the best of that person's faces against the card.
-    scores = np.stack([(faces @ p.faces.T).max(axis=1) for p in people], axis=1)
+    # every[card, person] over all the cards, named or not, as the faces
+    # are: where each person looks most like themselves in this scan.
+    all_faces = np.stack([face for _, face, _, _ in cards])
+    every = np.stack([(all_faces @ p.faces.T).max(axis=1) for p in people], axis=1)
+    row_of_card = {}
+    for card, (_, _, _, name) in enumerate(cards):
+        if not name:
+            row_of_card[card] = len(row_of_card)
+    unrefused = every[list(row_of_card)]
+    # scores[row, person]: the unnamed cards only, without what was refused.
+    scores = unrefused.copy()
     for row, (position, _) in enumerate(candidates):
         for column, key in enumerate(keys):
             if (position, key) in refused:
@@ -598,22 +653,37 @@ def match(
         return not len(others) or scores[row, column] - others.max() >= margin
 
     named: dict[int, Suggestion] = {}
+    # Would have been named but for their size: asked about instead.
+    held: dict[int, Suggestion] = {}
     for column, person in enumerate(people):
         if keys[column] in taken:
             continue
-        row = int(np.argmax(scores[:, column]))
-        if candidates[row][0] in small:
+        row = row_of_card.get(int(np.argmax(every[:, column])))
+        if row is None:
+            # Their best card carries somebody else's name.
             continue
-        if scores[row, column] < automatic or int(np.argmax(scores[row])) != column:
+        position = candidates[row][0]
+        if (position, keys[column]) in refused:
             continue
-        if not clear_of_others(row, column):
+        value = unrefused[row, column]
+        if value < automatic or int(np.argmax(unrefused[row])) != column:
             continue
-        named[row] = Suggestion(candidates[row][0], person.name, float(scores[row, column]))
+        # A name refused on this card still counts as close: once "Sammy"
+        # is taken off a card, "Sam" -- the same face under another
+        # name -- is not put on it in its place.
+        others = np.delete(unrefused[row], column)
+        if len(others) and value - others.max() < margin:
+            continue
+        found = Suggestion(position, person.name, float(value))
+        if position in small:
+            held[row] = found
+        else:
+            named[row] = found
 
     on_a_card = taken | {s.name.casefold() for s in named.values()}
-    offered: dict[int, Suggestion] = {}
+    offered: dict[int, Suggestion] = dict(held)
     for row in range(len(candidates)):
-        if row in named:
+        if row in named or row in offered:
             continue
         column = int(np.argmax(scores[row]))
         if keys[column] in on_a_card and scores[row, column] >= max(same_person, minimum_similarity):

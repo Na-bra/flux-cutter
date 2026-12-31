@@ -5272,8 +5272,9 @@ biggest card in one video and match the next:
 **In the window.** `_matches(result, mode)` builds `refused` from
 `library.declined()` and the session's `_declined`, and `small` from
 `worker.small_cards`. `small_cards` opens the file by path for its height
-(the shared `source` descriptor may be mid-export, and two readers of one descriptor break each other; see `VideoSource`); a file it can't
-open is taken as 480 lines high. `_name_known(result, settings)` applies
+(the shared `source` descriptor may be mid-export, and two readers of one descriptor break each other; see `VideoSource`), then at
+`source.path` if the file was found elsewhere since. If neither opens, every
+card counts as small (see the review fixes below). `_name_known(result, settings)` applies
 `named` through `worker.name_people`, which renames every card and saves
 once, so the kept scan and the library learn the names like any other.
 It runs when a scan arrives (`_scan_worker`, before the tabs lock, for a
@@ -5298,3 +5299,65 @@ gives each test its own.
 
 **Not done.** The folder view's cast is unchanged. The live-action
 figure rests on two actors from one show.
+
+**Review fixes (30 December).** Three reviewers (the rule against the
+design, the window and persistence, data safety), an adversarial verifier
+each, and a replay through `Bridge` on a copy of the user's kept scans.
+17 of 20 findings were confirmed, 12 distinct. What changed:
+- *`match`, the named pass*, decides on `every[card, person]`, scores over
+  all cards with faces, named or not, before refusals. A person is named
+  only on their overall best card, and only if that card is unnamed, not
+  refused for them, its top person (refused names included) is them, and no
+  one (refused names included) is within the margin. Otherwise nothing of
+  theirs is named, and the offer passes handle them. Before, `scores` held
+  unnamed cards only, with refusals at -inf, so a refusal or a name given
+  in the last pass moved the person's "best card" to the runner-up. That
+  showed up as a cleared name jumping to the same wrong person's split card,
+  a second `open_tab` naming more (not idempotent), and "Sam" replacing a
+  cleared "Sammy". On the five animation pairs and the live-action pairs
+  the named cards are identical before and after (scratch script, old
+  `match` from HEAD against the new one).
+- *Small cards* that pass the named test are `held` and offered, and leave
+  `open_rows`, so the person's best full-size card is offered by the
+  `suggest`-style pass when it clears that pass's margin. Before, a small
+  best card made the person skip naming, and then the margin between the
+  tiny card and the real one (0.98 / 0.95) suppressed both offers.
+- *Limit, from the replay*: when a person's best card is cleared or taken,
+  their other cards go to the offer passes, and if two of them score within
+  the margin of each other none is offered. On the S2E10 reconstruction,
+  clearing Roman on card #1 leaves his other cards at 0.889 and 0.884, so
+  no "Roman?" shows. The pre-fix code did the same.
+- *`small_cards`* tries `video_path`, then `source.path`; if neither opens,
+  it returns every position. The 480-line guess made the threshold smaller
+  for taller footage, so it named more, not fewer. A moved file keeps
+  scanning through the held descriptor on macOS, so this path is real.
+- *`name_people`* no longer clears `reused`, and writes through
+  `_keep_names`. That puts each name on the kept scan's own group with the
+  same `card_faces` (timestamp to 3 places, integer box corner, as
+  app/scans.py stores boxes) and nothing else. Before, it saved the tab's
+  whole group list through `_keep_edited`, and the tab's copy can be older
+  than the kept scan after Folder view edits (`name_cast_person`,
+  `edit_cast` discard). `open_tab` made that write on a click.
+- *Library writes* hold a module `RLock` (`_locked` on `_ensure`, `_read`,
+  `_write`, `remember`, `_fill_in_pictures`, `known`, `forget`, `rename`,
+  `decline`, `declined`; re-entrant because `rename` → `scans.save` →
+  `remember`), and `_write` uses its own `mkstemp` file. Before, all writers
+  shared `people.tmp`: in the verifier's run 122 of 150 concurrent
+  remember+decline pairs lost the decline and 27 left an unreadable file,
+  which `_read` takes as `{}`, after which the next save keeps one scan.
+  `_matches` iterates a copy of `_declined`, and prints the traceback of a
+  failed match instead of only returning nothing.
+- *Merge and split* (`_carry_answers`) decline, on each new card sharing
+  any `card_faces` with an old one, every name declined on the old one.
+  `_card_identity` includes `first_seen` and `detection_count`, which a
+  merge changes, so all answers used to lapse.
+- *Announcing*: `_VideoTab.named` (auto names this session) feeds the
+  payload's `autoNamed`, which the gallery meta line shows while the name
+  is on a card. `_VideoTab.unannounced` holds names put on behind and is
+  returned once as `named` by the next `open_tab`, `close_tab` or
+  `onTabOpened`. `_name_on_screen` is the one place a tab coming on screen
+  is named; `close_tab` and `_scan_ended` now call it too. `onStatus`
+  carries `named` so the page redraws the People panel.
+- *Tests*: `tests/__init__.py` also sets `FLUXCUTTER_DEV_BUNDLE_DIR`, and
+  its docstring says what it does not cover (a test module imported by its
+  bare name). Twelve new tests, each failing on the pre-fix code.

@@ -2459,6 +2459,9 @@ def _arrives(bridge, monkeypatch, path, *people):
     )
     monkeypatch.setattr(web, "scan", lambda *a, **k: made)
     monkeypatch.setattr(bridge, "_start_preview", lambda: None)
+    # There is no footage here to measure faces against; their size has
+    # its own tests in test_ui_worker.py.
+    monkeypatch.setattr(web, "small_cards", lambda *a: set())
     bridge._scan_worker(Path(path), ScanSettings())
 
 
@@ -2506,6 +2509,86 @@ def test_clearing_a_name_given_by_itself_keeps_it_off_that_card(bridge, monkeypa
     assert cleared["people"][0]["suggestion"] is None
     again, named = bridge._name_known(bridge._scan_result, bridge._scan_settings)
     assert named == [] and again.people[0].name is None
+
+
+def _seen_at(index, vector, at, name=None):
+    """A card whose faces are its own: folder_person's all share one
+    moment, so a merge, or a name saved card by card, could not tell two
+    of them apart."""
+    import dataclasses
+
+    made = folder_person(index, vector, name=name)
+    made.group.observations = [
+        dataclasses.replace(seen, source_timestamp=at + step)
+        for step, seen in enumerate(made.group.observations)
+    ]
+    return dataclasses.replace(made, first_seen=at, last_seen=at + 2)
+
+
+def test_names_put_on_behind_another_tab_are_said_when_it_is_opened(bridge, monkeypatch):
+    """The status line it was said in is soon the next scan's, so the tab
+    says it once when opened, and under its cards for as long as it lasts."""
+    _arrives(bridge, monkeypatch, "/videos/s2e1.mp4", folder_person(0, [0, 1, 0]))
+    _library_knows("Jamie", [1, 0, 0])
+    bridge._tabs.append(web._VideoTab(path=Path("/videos/s2e2.mp4"), state="waiting"))
+    _arrives(bridge, monkeypatch, "/videos/s2e2.mp4", folder_person(0, [0.95, 0.05, 0]))
+
+    said = [json.loads(c[len("onStatus("):-1]) for c in bridge.window.calls if c.startswith("onStatus(")]
+    assert said[-1]["named"] is True
+    opened = bridge.open_tab("/videos/s2e2.mp4")
+    bridge.open_tab("/videos/s2e1.mp4")
+    again = bridge.open_tab("/videos/s2e2.mp4")
+
+    assert opened["named"] == ["Jamie"] and opened["video"]["autoNamed"] == ["Jamie"]
+    assert again["named"] == [] and again["video"]["autoNamed"] == ["Jamie"]
+
+
+def test_the_tab_shown_when_another_closes_is_named_as_opening_it_would_be(bridge, monkeypatch):
+    _arrives(bridge, monkeypatch, "/videos/s2e1.mp4", folder_person(0, [0.95, 0.05, 0]))
+    bridge._tabs.append(web._VideoTab(path=Path("/videos/s2e2.mp4"), state="waiting"))
+    _arrives(bridge, monkeypatch, "/videos/s2e2.mp4", folder_person(0, [0, 1, 0]))
+    bridge.open_tab("/videos/s2e2.mp4")
+    _library_knows("Jamie", [1, 0, 0])
+
+    closed = bridge.close_tab("/videos/s2e2.mp4")
+
+    assert closed["path"] == "/videos/s2e1.mp4"
+    assert closed["named"] == ["Jamie"]
+    assert closed["video"]["people"][0]["name"] == "Jamie"
+
+
+def test_a_name_cleared_stays_off_the_card_it_is_merged_into(bridge, monkeypatch):
+    """Merging makes a new card, which the answers about the old ones used
+    not to reach: Jamie went back on by himself."""
+    _library_knows("Jamie", [1, 0, 0])
+    _arrives(
+        bridge, monkeypatch, "/videos/s2e1.mp4",
+        _seen_at(0, [1, 0, 0], 10.0), _seen_at(1, [0.9, 0.3, 0], 20.0),
+    )
+    card_at = lambda at: next(p for p in bridge._scan_result.people if p.first_seen == at)
+    assert card_at(10.0).name == "Jamie"
+
+    bridge.select_person(card_at(10.0).index, "")
+    bridge._queue.wait(5)
+    bridge.edit_people("rename", [], "")
+    bridge.decline_suggestion(card_at(20.0).index, "Jamie")
+    bridge.select_person(card_at(20.0).index, "")
+    merged = bridge.edit_people("merge")
+    again, named = bridge._name_known(bridge._scan_result, bridge._scan_settings)
+
+    assert merged["applied"] is True and len(merged["people"]) == 1
+    assert merged["people"][0]["suggestion"] is None
+    assert named == [] and again.people[0].name is None
+
+    # Opened again tomorrow: only what the library kept is known.
+    restarted = web.Bridge()
+    try:
+        tomorrow, named = restarted._name_known(bridge._scan_result, bridge._scan_settings)
+        assert named == [] and tomorrow.people[0].name is None
+        assert restarted._scan_payload(tomorrow)["people"][0]["suggestion"] is None
+    finally:
+        restarted.shutdown()
+        restarted._queue.wait(5)
 
 
 def test_a_named_card_is_not_offered_a_name(bridge):
@@ -3602,6 +3685,7 @@ def test_a_scan_queued_for_another_video_keeps_the_tab_on_screen_s_settings(
 
 def test_a_name_from_one_tab_goes_on_in_the_next_when_it_is_opened(bridge, monkeypatch):
     """#77: the same face in the next tab is named, not just offered."""
+    monkeypatch.setattr(web, "small_cards", lambda *a: set())
     monkeypatch.setattr(bridge, "_start_preview", lambda: None)
     vector = [1, 0, 0]
     made = lambda path: ScanResult(  # noqa: E731

@@ -757,28 +757,138 @@ def test_live_action_settings_are_unchanged_so_its_kept_scans_still_match():
 # ------------------------------------------- names from other videos (#77)
 
 
-def test_several_cards_are_named_at_once_and_kept(footage, scanned):
+@pytest.fixture
+def two_people(monkeypatch):
+    """A scan that finds two people, one second apart and far apart on screen."""
+    from app.ui import worker as worker_module
+
+    def made(timestamp, x, vector):
+        face = np.asarray(vector, dtype=np.float32)
+        seen = FaceObservation(
+            embedding=face / np.linalg.norm(face),
+            detection=FaceDetection(box=BoundingBox(x, 0, x + 80, 80), confidence=0.9),
+            face_crop=np.full((4, 4, 3), 3, dtype=np.uint8),
+            source_timestamp=timestamp,
+            frame_index=int(timestamp),
+        )
+        group = FaceIdentityGroup(group_id=int(timestamp), observations=[seen])
+        group.representative_embedding = seen.embedding
+        group.representative_observation = seen
+        return group
+
+    def fake_scan_footage(source, settings, cancel, on_progress, prints=None):
+        groups = [made(1.0, 0, [1.0] + [0.0] * 511), made(2.0, 200, [0.0, 1.0] + [0.0] * 510)]
+        return FakePipelineResult(groups), 120.0, 3, []
+
+    monkeypatch.setattr(worker_module, "_scan_footage", fake_scan_footage)
+    monkeypatch.setattr(worker_module, "fetch_models", lambda **kwargs: None)
+
+
+def test_several_cards_are_named_at_once_and_kept(footage, two_people):
     from app.ui.worker import name_people, scan
 
     first = scan(footage)
     first.close()
-    named = name_people(first, ScanSettings(), {0: "Jamie"})
+    named = name_people(first, ScanSettings(), {0: "Jamie", 1: "Sam"})
     again = scan(footage)
     again.close()
 
-    assert named.people[0].name == "Jamie"
-    assert again.people[0].name == "Jamie"
+    assert sorted(p.name for p in named.people) == ["Jamie", "Sam"]
+    assert sorted(p.name for p in again.people) == ["Jamie", "Sam"]
 
 
-def test_a_card_of_small_faces_is_told_apart_from_the_frame_height():
-    """The video cannot be opened here, so a 480-line frame is assumed:
-    80 pixels is a sixth of that, so not small at a tenth, small at a fifth."""
+def test_naming_keeps_what_was_changed_in_the_kept_scan_since(footage, two_people):
+    """The cards on screen can be older than the kept scan: the Folder view
+    may have discarded one since. A name going on must not put it back."""
+    from app.ui.worker import apply_edit, name_people, scan
+
+    on_screen = scan(footage)
+    on_screen.close()
+    elsewhere = scan(footage)
+    elsewhere.close()
+    sam = next(p.index for p in elsewhere.people if p.first_seen == 2.0)
+    apply_edit(elsewhere, ScanSettings(), "discard", [sam])
+
+    jamie = next(p.index for p in on_screen.people if p.first_seen == 1.0)
+    name_people(on_screen, ScanSettings(), {jamie: "Jamie"})
+    kept = scan(footage)
+    kept.close()
+
+    assert [(p.first_seen, p.name) for p in kept.people] == [(1.0, "Jamie")]
+
+
+def test_a_reused_scan_is_still_reused_once_named(footage, two_people):
+    """The window says how much work a reused scan saved; a name going on
+    by itself is not a rescan."""
+    from app.ui.worker import name_people, scan
+
+    scan(footage).close()
+    reused = scan(footage)
+    reused.close()
+
+    assert name_people(reused, ScanSettings(), {0: "Jamie"}).reused
+
+
+def _clip(path: Path, height: int) -> Path:
+    """One black frame, `height` lines high: enough for anything that asks
+    a video its size."""
+    import av
+
+    with av.open(str(path), mode="w") as out:
+        stream = out.add_stream("mpeg4", rate=1)
+        stream.width, stream.height, stream.pix_fmt = height * 16 // 9 // 2 * 2, height, "yuv420p"
+        frame = av.VideoFrame.from_ndarray(
+            np.zeros((height, stream.width, 3), dtype=np.uint8), format="rgb24"
+        ).reformat(format="yuv420p")
+        for packet in stream.encode(frame):
+            out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
+    return path
+
+
+def test_a_card_of_small_faces_is_told_apart_from_the_frame_height(tmp_path):
+    """80-pixel faces: a ninth of a 720-line frame, so not small at a
+    tenth and small at a fifth; under a tenth of a 1080-line one."""
+    from app.ui.worker import small_cards
+
+    def scanned_from(path):
+        return ScanResult(
+            video_path=path, video_duration=60.0,
+            sample_interval=0.5, people=[person_at(1.0, 2.0)],
+        )
+
+    tall = scanned_from(_clip(tmp_path / "720.mp4", 720))
+    assert small_cards(tall, 0.10) == set()
+    assert small_cards(tall, 0.20) == {0}
+    assert small_cards(scanned_from(_clip(tmp_path / "1080.mp4", 1080)), 0.10) == {0}
+
+
+def test_every_card_counts_as_small_when_the_video_cannot_be_opened():
+    """Guessing the size named the cards the guard holds back whenever the
+    footage was taller than the guess, so nothing is named by itself."""
     from app.ui.worker import small_cards
 
     result = ScanResult(
         video_path=Path("/nowhere/episode.mp4"), video_duration=60.0,
-        sample_interval=0.5, people=[person_at(1.0, 2.0)],
+        sample_interval=0.5, people=[person_at(1.0, 2.0), person_at(3.0)],
     )
 
-    assert small_cards(result, 0.10) == set()
-    assert small_cards(result, 0.20) == {0}
+    assert small_cards(result, 0.10) == {0, 1}
+
+
+def test_a_video_moved_since_its_scan_is_measured_where_it_is_now(tmp_path):
+    from app.ui.worker import small_cards
+    from app.video.source import VideoSource
+
+    moved = _clip(tmp_path / "moved.mp4", 1080)
+    source = VideoSource(moved)
+    try:
+        result = ScanResult(
+            video_path=tmp_path / "where-it-was.mp4", video_duration=60.0,
+            sample_interval=0.5, people=[person_at(1.0, 2.0)], source=source,
+        )
+        assert small_cards(result, 0.05) == set()
+        assert small_cards(result, 0.10) == {0}
+    finally:
+        source.close()

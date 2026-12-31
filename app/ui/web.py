@@ -24,6 +24,7 @@ import io
 import json
 import sys
 import threading
+import traceback
 from pathlib import Path
 
 import webview
@@ -41,6 +42,7 @@ from app.ui.worker import (
     ScanResult,
     ScanSettings,
     available_encoders,
+    card_faces,
     default_encoder,
     export,
     find_shots,
@@ -221,6 +223,17 @@ def _filename_part(name: str | None) -> str:
     return "-".join(name.split()).lower()
 
 
+def _unique(names: list[str]) -> list[str]:
+    """Each name once, the first spelling kept, in the order given."""
+    seen: set[str] = set()
+    kept = []
+    for name in names:
+        if name.casefold() not in seen:
+            seen.add(name.casefold())
+            kept.append(name)
+    return kept
+
+
 def _named_note(names: list[str]) -> str:
     """What the window says when names from other videos went on cards (#77)."""
     if len(names) == 1:
@@ -303,6 +316,13 @@ class _VideoTab:
     # What the file name box held when the tab was left. The page's, not
     # Python's: the box can hold a name typed by hand.
     filename: str = ""
+    # Names that went on its cards by themselves this session (#77), said
+    # under its cards for as long as they are on one.
+    named: list[str] = dataclasses.field(default_factory=list)
+    # Of those, the ones put on while it was not showing, said once when
+    # it is next shown: the status line it was said in at the time has
+    # usually been taken over by the next scan in the queue.
+    unannounced: list[str] = dataclasses.field(default_factory=list)
 
 
 class Bridge:
@@ -677,12 +697,29 @@ class Bridge:
                 self._active_tab = tab
                 self._unstash(tab)
             tab.fresh = False
-            named = []
-            if self._scan_result is not None and not self._busy_with(self._scan_result.video_path):
-                chosen = {p.index for p in self._selected}
-                self._scan_result, named = self._name_known(self._scan_result, self._scan_settings)
-                self._selected = [p for p in self._scan_result.people if p.index in chosen]
+            named = self._name_on_screen()
             return {**self._tab_view(), "named": named}
+
+    def _name_on_screen(self) -> list[str]:
+        """Names the cards on screen that are clearly someone named in
+        another video, whichever way the tab came on screen (#77).
+
+        Returns what the page should say was named: the names just put
+        on, and any put on while the tab was not showing. Called with the
+        tabs locked.
+        """
+        tab = self._active_tab
+        named: list[str] = []
+        if self._scan_result is not None and not self._busy_with(self._scan_result.video_path):
+            chosen = {p.index for p in self._selected}
+            self._scan_result, named = self._name_known(self._scan_result, self._scan_settings)
+            self._selected = [p for p in self._scan_result.people if p.index in chosen]
+        if tab is None:
+            return named
+        said = _unique(tab.unannounced + named)
+        tab.unannounced = []
+        tab.named = _unique(tab.named + named)
+        return said
 
     def close_tab(self, video: str, current_filename: str = "") -> dict:
         """Closes a video's tab, and takes its scan out of the queue if it is in it.
@@ -711,6 +748,7 @@ class Bridge:
             position = self._tabs.index(tab)
             self._tabs.remove(tab)
             old = self._result_of(tab)
+            named: list[str] = []
             if tab is self._active_tab:
                 # The tab beside it, as closing a tab anywhere else does.
                 beside = self._tabs[min(position, len(self._tabs) - 1)] if self._tabs else None
@@ -718,13 +756,14 @@ class Bridge:
                 self._unstash(beside)
                 if beside is not None:
                     beside.fresh = False
+                    named = self._name_on_screen()
             tab.saved = None
             self._release(old)
             if queued is not None:
                 stopped = self._queue.cancel(queued.id)
                 if stopped is not None and not stopped.running:
                     self._dropped(stopped)
-            return {"closed": True, **self._tab_view()}
+            return {"closed": True, **self._tab_view(), "named": named}
 
     def _scan_ended(self, tab: _VideoTab) -> None:
         """A tab's scan that will not arrive: cancelled, failed or dropped.
@@ -747,7 +786,10 @@ class Bridge:
                     self._active_tab = beside
                     self._unstash(beside)
                     moved = beside is not None
-            view = self._tab_view() if moved else None
+            view = None
+            if moved:
+                named = self._name_on_screen()
+                view = {**self._tab_view(), "named": named}
         if view is not None:
             # The tab on screen went, so the page shows the one beside it.
             self._emit("onTabOpened", view)
@@ -1048,8 +1090,10 @@ class Bridge:
                 self._release(result)
                 return
             tab.state = "ready"
+            tab.named = _unique(tab.named + named)
             if tab is not self._active_tab:
                 self._fill_tab_behind(tab, result, settings)
+                tab.unannounced = _unique(tab.unannounced + named)
                 payload = None
             else:
                 replaced = self._scan_result
@@ -1078,7 +1122,9 @@ class Bridge:
                 {
                     "text": f"{video_path.name} is scanned: {people} "
                     f"{'person' if people == 1 else 'people'}. Its tab is ready."
-                    + (f" {_named_note(named)}" if named else "")
+                    + (f" {_named_note(named)}" if named else ""),
+                    # The People panel counts their videos, so it is redrawn.
+                    "named": bool(named),
                 },
             )
         else:
@@ -1132,13 +1178,14 @@ class Bridge:
         spec = get_mode(mode)
         saved = library.declined()
         refused = set()
+        # A copy: the page's thread can add a "not them" while a scan
+        # arriving on the queue's is matched here.
+        said = tuple(self._declined)
         for position, person in enumerate(result.people):
             identity = self._card_identity(result, person)
             key = self._card_key(result, person)
             refused.update((position, name) for name, cards in saved.items() if key in cards)
-            refused.update(
-                (position, name.casefold()) for seen, name in self._declined if seen == identity
-            )
+            refused.update((position, name.casefold()) for seen, name in said if seen == identity)
         try:
             return library.match(
                 [person.group for person in result.people],
@@ -1149,6 +1196,10 @@ class Bridge:
                 small=small_cards(result, spec.naming.min_face_share),
             )
         except Exception:
+            # Names are a convenience and must not stop the cards being
+            # shown, but a failure here once hid every suggestion without a
+            # word (#77), so it is at least said where a developer looks.
+            traceback.print_exc()
             return library.Matches([], [])
 
     def _name_known(self, result: ScanResult, settings: ScanSettings | None) -> tuple[ScanResult, list[str]]:
@@ -1264,7 +1315,18 @@ class Bridge:
             # saved rather than leaving the speed unexplained.
             "reused": result.reused,
             "originalSeconds": result.original_seconds,
+            # Names from other videos that went on these cards by
+            # themselves and are still on one: said under the cards, where
+            # the next scan in the queue cannot talk over it (#77).
+            "autoNamed": self._auto_named(result),
         }
+
+    def _auto_named(self, result: ScanResult) -> list[str]:
+        tab = self._active_tab
+        if tab is None or result is not self._scan_result:
+            return []
+        on_cards = {person.name.casefold() for person in result.people if person.name}
+        return [name for name in tab.named if name.casefold() in on_cards]
 
     # ---------------------------------------------------- the named people
 
@@ -1319,8 +1381,8 @@ class Bridge:
             if not self.window.create_confirmation_dialog(
                 f"Merge {old} into {existing.name}?",
                 f"Every face saved as {old} becomes {existing.name}, and the name "
-                f"changes on their cards in every video. Later scans will offer "
-                f"{existing.name} only.",
+                f"changes on their cards in every video. Later scans know them "
+                f"as {existing.name} only.",
             ):
                 return {"applied": False, "reason": None}
         try:
@@ -1669,6 +1731,8 @@ class Bridge:
             chosen = set(indexes) | {p.index for p in self._selected}
             self._selected = [p for p in updated.people if p.index in chosen]
         else:
+            if operation in ("merge", "split"):
+                self._carry_answers(before, updated, indexes)
             self._selected = []
         # Whoever is selected now is made of different cards than a moment
         # ago, so their reel is a different reel: the cut list is rebuilt
@@ -1676,6 +1740,32 @@ class Bridge:
         self._rebuild_cuts()
         self._preview_token += 1
         return {"applied": True, **self._scan_payload(updated), "note": _edit_note(operation, indexes, name)}
+
+    def _carry_answers(self, before: ScanResult, updated: ScanResult, indexes: list[int]) -> None:
+        """A "not them", or a name cleared, holds for whatever the card became.
+
+        A merge or a split makes new cards, told apart from the old by when
+        they start and how many faces they hold, so every answer about the
+        cards involved was forgotten -- and a name cleared on one card came
+        back on the merged card by itself (#77). Each new card holding any
+        of an old card's faces takes that card's answers.
+        """
+        saved = library.declined()
+        said = tuple(self._declined)
+        for person in before.people:
+            if person.index not in indexes:
+                continue
+            identity = self._card_identity(before, person)
+            key = self._card_key(before, person)
+            names = {name.casefold() for seen, name in said if seen == identity}
+            names |= {name for name, cards in saved.items() if key in cards}
+            if not names:
+                continue
+            faces = set(card_faces(person.group))
+            for card in updated.people:
+                if faces & set(card_faces(card.group)):
+                    for name in sorted(names):
+                        self._decline(updated, card, name)
 
     def tracks_of(self, index: int) -> dict:
         """The tracks in one card, as pictures, for choosing a split point."""

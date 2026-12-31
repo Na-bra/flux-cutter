@@ -566,7 +566,10 @@ def name_people(
 ) -> "ScanResult":
     """Names several cards at once, and keeps the names (#77).
 
-    The same as renaming each in turn with `apply_edit`, written back once.
+    Only the names are written back, onto the same cards in the kept scan.
+    The scan on screen can be older than the one kept -- the Folder view
+    may have discarded a card of the same video since -- and writing its
+    cards back, as an edit does, put that card back.
 
     Raises:
         EditError: If a card is not in this scan, or a name cannot be used.
@@ -580,30 +583,87 @@ def name_people(
         padding_ratio=settings.padding_ratio,
         thumbnail_size=CARD_PICTURE_SIZE,
     )
-    updated = replace(scan_result, people=_people_from(gallery), reused=False)
-    _keep_edited(updated, settings, gallery)
+    # Still reused: a name put on is not a rescan, and the window says
+    # how much work a reused scan saved.
+    updated = replace(scan_result, people=_people_from(gallery))
+    _keep_names(
+        updated,
+        settings,
+        {card_faces(groups[index]): groups[index].name for index in names},
+    )
     return updated
 
 
-# What a frame is taken to be when the video cannot be opened to ask: the
-# smallest size footage is commonly found at, so a guard on face size
-# errs towards holding back.
-ASSUMED_FRAME_HEIGHT = 480
+def card_faces(group) -> tuple:
+    """A card told apart by the faces in it: when, and where, to the pixel
+    a kept scan stores (app/scans.py keeps boxes as whole numbers)."""
+    return tuple(
+        sorted(
+            (
+                round(float(o.source_timestamp), 3),
+                int(o.detection.box.x_min),
+                int(o.detection.box.y_min),
+            )
+            for o in group.observations
+        )
+    )
+
+
+def _keep_names(scan_result: "ScanResult", settings: ScanSettings, names: dict[tuple, str]) -> None:
+    """Puts names on the kept scan's own cards, where the same faces are
+    and nobody has named them yet. Best effort, as `_keep_edited` is."""
+    key, existing = _find_kept(scan_result, settings)
+    if existing is None:
+        return
+    groups = []
+    changed = False
+    for group in existing.groups:
+        name = names.get(card_faces(group)) if not group.name else None
+        if name:
+            group = replace(group, name=name)
+            changed = True
+        groups.append(group)
+    if not changed:
+        return
+    try:
+        save_scan(
+            key,
+            replace(
+                existing,
+                groups=groups,
+                edited=True,
+                video=existing.video or scan_result.video_path.name,
+            ),
+        )
+    except OSError:
+        pass
 
 
 def small_cards(scan_result: "ScanResult", share: float) -> set[int]:
     """Cards whose faces are typically less than `share` of the frame high.
 
     Opens the file by its path rather than through `source`, which may be
-    in use by an export: two readers of one descriptor break each other.
+    in use by an export: two readers of one descriptor break each other --
+    where it was scanned, then where it was found since. If neither can be
+    opened, every card counts as small. Guessing a size named cards the
+    guard was there to hold back whenever the footage was taller than the
+    guess.
     """
-    height = ASSUMED_FRAME_HEIGHT
-    try:
-        with av.open(str(scan_result.video_path)) as container:
-            stream = next(s for s in container.streams if s.type == "video")
-            height = stream.height or height
-    except Exception:
-        pass
+    height = None
+    places = [scan_result.video_path]
+    if scan_result.source is not None and scan_result.source.path != scan_result.video_path:
+        places.append(scan_result.source.path)
+    for place in places:
+        try:
+            with av.open(str(place)) as container:
+                stream = next(s for s in container.streams if s.type == "video")
+                height = stream.height or None
+        except Exception:
+            continue
+        if height:
+            break
+    if not height:
+        return set(range(len(scan_result.people)))
     small = set()
     for position, person in enumerate(scan_result.people):
         heights = [
@@ -621,7 +681,26 @@ def _keep_edited(scan_result: "ScanResult", settings: ScanSettings, gallery) -> 
     Best effort: an edit the user can see must not fail because the cache
     could not be written. It would simply have to be made again.
     """
-    key, existing = find_scan(
+    key, existing = _find_kept(scan_result, settings)
+    if existing is None:
+        return
+    try:
+        save_scan(
+            key,
+            replace(
+                existing,
+                groups=gallery.groups,
+                edited=True,
+                video=existing.video or scan_result.video_path.name,
+            ),
+        )
+    except OSError:
+        pass
+
+
+def _find_kept(scan_result: "ScanResult", settings: ScanSettings):
+    """The kept scan these cards came from, and its key."""
+    return find_scan(
         scan_result.video_path,
         sample_interval=settings.sample_interval,
         confidence_threshold=settings.confidence_threshold,
@@ -637,20 +716,6 @@ def _keep_edited(scan_result: "ScanResult", settings: ScanSettings, gallery) -> 
         cooccurrence_similarity_ceiling=settings.cooccurrence_similarity_ceiling,
         min_detections=settings.min_detections,
     )
-    if existing is None:
-        return
-    try:
-        save_scan(
-            key,
-            replace(
-                existing,
-                groups=gallery.groups,
-                edited=True,
-                video=existing.video or scan_result.video_path.name,
-            ),
-        )
-    except OSError:
-        pass
 
 
 def _scan_footage(source, settings, cancel, on_progress, prints=None):
