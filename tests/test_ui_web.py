@@ -1574,12 +1574,19 @@ def test_two_exports_to_one_file_are_refused(bridge, monkeypatch, tmp_path):
     ran for half an hour, gone -- so the name has to be changed first."""
     encode = FakeEncode(hold="out.mp4")
     queued_exports(bridge, monkeypatch, tmp_path, ["out.mp4"], encode)
+    # Running, not still waiting for the queue's thread to take it up: on a
+    # busy machine it could be either, and the count below says which.
+    assert encode.running.wait(5), "the first export never started"
 
     refused = bridge.start_export(str(tmp_path), "out.mp4", "libx264", "Standard")
 
     assert refused["started"] is False
     assert "out.mp4" in refused["reason"] and "name" in refused["reason"]
     assert refused["waiting"] == 0
+
+    encode.release()
+    assert bridge._queue.wait(5)
+    assert encode.written == ["out.mp4"]
 
 
 def test_the_page_draws_the_queue_and_can_act_on_every_row():
