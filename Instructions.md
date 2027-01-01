@@ -5218,3 +5218,52 @@ direction)` is `move_picked_video` over `self._folder.videos` instead of
 remapping (§69). `_set_payload()` (`inSet`) lists the folder's videos in
 order. `onFolderScanned` and every move carry it, and `drawPicks` draws it
 only in the folder view, without the × (a folder's set is the folder).
+
+## 74. A damaged video is scanned past the damage
+
+A run of bad bytes mid-file (an interrupted download or copy) makes PyAV
+raise `av.InvalidDataError` out of `container.decode`. `extract_frames` let
+it escape, and it is a `ValueError`, not `VideoLoadError`/`CutterError`/
+`OSError`, so `folder._scan_each` and `run_batch` didn't pass over the
+video: one damaged episode stopped the whole folder scan or batch, with
+"[Errno 1094995529] Invalid data found when processing input" and no name.
+
+The user chose (1 January) to have such a video scanned, as a player plays
+it, rather than passed over.
+
+- `frames.decode_past_damage(container, *streams, damaged=)`: demuxes and
+  decodes packet by packet, as `container.decode` does, and skips a packet
+  whose decode raises `av.FFmpegError`. After a refused packet or a frame
+  with `is_corrupt`, a video stream's frames are dropped until its next
+  `key_frame`: they are drawn from lost references and come back without
+  error (the 12 s repro clip: zeroed at 6.8 s, one frame flagged corrupt,
+  smeared to the keyframe at 9.37 s). Audio frames are independent; a bad
+  audio packet loses only itself. Stretches go into `damaged` as
+  `(last good video frame, keyframe resumed at)`, or `(t, None)` when
+  nothing good followed or demux itself failed.
+- Every decode loop uses it: `_iter_sampled_frames`, `worker._decode_from`
+  (card pictures), `shots._first_frame_of`, `repeats.fingerprint` and the
+  cutter's `_write_segment` loop.
+- The stretches travel with the scan: `ScanResult.damaged`,
+  `CachedScan.damaged`, `"damaged"` in the kept scan's manifest (absent in
+  older ones, read as `[]`), `ExportPlan.damaged` on the command line.
+- `cutter.Clip.damaged` and `cut_segments(..., damaged=)`: `cut_clips`
+  splits each segment around each stretch (`around_damage`) before probing,
+  and drops a piece under `SHORTEST_PIECE_BESIDE_DAMAGE` (0.5 s). The reel's
+  picture is written frame by frame, so a gap inside a cut would have put it
+  behind its sound. Damage the scan's NONREF decode never met is still
+  decoded past at export.
+- `frames.describe_damage(name, damaged)` is the one sentence, used by the
+  window's scan payload (`"damage"`), the behind-tab status, the folder
+  payload (`"damaged"`, shown with the skipped list) and the CLI scan.
+- `FrameExtractionError` is now a `VideoLoadError`, so a video with no
+  picture is passed over by name in a folder scan and a batch too.
+
+Tests: `tests/test_damaged_video.py` (generated mpeg4 + AAC, not gated on
+assets: `around_damage`, a reel of one and of two videos measured against
+the recorded stretch, export with no stretch given), `test_frames.py`
+(reading past, recording, the sentence), `test_scans.py` (kept with the
+scan), `test_ui_web.py` (payloads), `test_ui_worker.py` (the window's export
+passes the stretches), `test_folder.py`/`test_batch.py` (no picture is passed
+over). Checked in WebKit against the real Bridge on two damaged clips; see
+docs/changes/2027-01-01-damaged-video.md.
