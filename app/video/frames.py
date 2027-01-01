@@ -1,11 +1,36 @@
 from collections.abc import Iterator
+from pathlib import Path
 
 import av
 import numpy as np
 
+from app.video.loader import VideoLoadError
 
-class FrameExtractionError(Exception):
-    """Raised when frames cannot be extracted from a video."""
+
+class FrameExtractionError(VideoLoadError):
+    """Raised when frames cannot be extracted from a video.
+
+    A kind of VideoLoadError, so whatever passes over a video it can't read
+    -- a folder scan, a batch -- passes over this one too. It used to be a
+    plain Exception, and a damaged stretch raised PyAV's own error besides,
+    so one damaged episode stopped a whole folder scan with "[Errno
+    1094995529] Invalid data found when processing input" and no file name.
+    """
+
+
+def _damaged(container, last_time: float, name: str | None) -> FrameExtractionError:
+    """What to say when decoding stops partway: which video, and where.
+
+    A container opened from a path is named after it; one opened from a
+    descriptor (app/video/source.py) is named "4", so the caller's name wins.
+    """
+    if not name:
+        opened = str(getattr(container, "name", "") or "")
+        name = Path(opened).name if opened and Path(opened).is_file() else "The video"
+    whole = int(last_time)
+    hours, rest = divmod(whole, 3600)
+    at = f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
+    return FrameExtractionError(f"{name} is damaged at {at} and can't be read past there.")
 
 
 def skip_nonreference_frames(video_stream) -> bool:
@@ -49,6 +74,7 @@ def extract_frames(
     sample_interval: float = 1.0,
     skip_nonreference: bool = True,
     watch=None,
+    name: str | None = None,
 ) -> Iterator[tuple[float, np.ndarray]]:
     """
     Yields frames from a video at approximately regular time intervals.
@@ -85,6 +111,8 @@ def extract_frames(
             reached the end of the video, and not if it stops short. How
             a scan fingerprints the video for repeats without decoding
             it a second time (`repeats.FingerprintCollector`).
+        name: What to call the video if it turns out to be damaged, for
+            a container that can't say (one opened from a descriptor).
 
     Yields:
         (timestamp, frame) tuples, where timestamp is in seconds and frame
@@ -92,7 +120,8 @@ def extract_frames(
 
     Raises:
         ValueError: If `sample_interval` is not a positive number.
-        FrameExtractionError: If the video contains no video stream.
+        FrameExtractionError: If the video contains no video stream, or,
+            while iterating, if a damaged stretch stops the decoder.
     """
     if sample_interval <= 0:
         raise ValueError("sample_interval must be greater than 0")
@@ -105,7 +134,7 @@ def extract_frames(
         raise FrameExtractionError("The container does not contain a video stream.")
 
     return _iter_sampled_frames(
-        container, video_stream, sample_interval, skip_nonreference, watch
+        container, video_stream, sample_interval, skip_nonreference, watch, name
     )
 
 
@@ -115,6 +144,7 @@ def _iter_sampled_frames(
     sample_interval: float,
     skip_nonreference: bool = True,
     watch=None,
+    name: str | None = None,
 ) -> Iterator[tuple[float, np.ndarray]]:
     """The decode loop itself, split out so validation above can stay eager."""
     next_sample_time = 0.0
@@ -130,12 +160,25 @@ def _iter_sampled_frames(
         )
         applied = skip_nonreference_frames(video_stream)
 
+    # How far decoding got, to say where a damaged stretch starts.
+    last_time = 0.0
     try:
         container.seek(0)
-        for frame in container.decode(video_stream):
+        frames = container.decode(video_stream)
+        while True:
+            try:
+                frame = next(frames)
+            except StopIteration:
+                break
+            except av.FFmpegError as error:
+                # A run of bad bytes mid-file (an interrupted download or
+                # copy). Players decode past it; this stops, but as an error
+                # that names the video and says where.
+                raise _damaged(container, last_time, name) from error
             if watch is not None:
                 watch.add(frame)
             timestamp = float(frame.time)
+            last_time = timestamp
 
             if timestamp >= next_sample_time:
                 yield timestamp, frame.to_ndarray(format="rgb24")

@@ -619,7 +619,10 @@ def _scan_footage(source, settings, cancel, on_progress, prints=None):
         frames = _shot_fed(
             _tracked_frames(
                 extract_frames(
-                    container, sample_interval=settings.sample_interval, watch=prints
+                    container,
+                    sample_interval=settings.sample_interval,
+                    watch=prints,
+                    name=source.path.name,
                 ),
                 total_frames,
                 cancel,

@@ -110,6 +110,29 @@ def test_every_video_is_scanned_and_a_bad_one_is_passed_over(tmp_path, monkeypat
     assert fingerprinted == [True, True, True]
 
 
+def test_a_damaged_video_is_passed_over_and_the_rest_are_scanned(tmp_path, monkeypatch):
+    """A damaged stretch used to raise PyAV's own error, which this did not
+    pass over: episode two stopped the season, and three was never read."""
+    from app.video.frames import FrameExtractionError
+
+    for name in ("e1.mp4", "e2.mp4", "e3.mp4"):
+        (tmp_path / name).write_bytes(b"x")
+
+    def fake_scan(path, **kwargs):
+        if path.name == "e2.mp4":
+            raise FrameExtractionError("e2.mp4 is damaged at 0:06 and can't be read past there.")
+        return result(path.name)
+
+    monkeypatch.setattr(folder_module, "scan", fake_scan)
+
+    scanned = scan_folder([tmp_path], SETTINGS)
+
+    assert [r.video_path.name for r in scanned.videos] == ["e1.mp4", "e3.mp4"]
+    assert scanned.skipped == [
+        (tmp_path / "e2.mp4", "e2.mp4 is damaged at 0:06 and can't be read past there.")
+    ]
+
+
 def test_a_folder_of_one_video_is_not_fingerprinted(tmp_path, monkeypatch):
     (tmp_path / "e1.mp4").write_bytes(b"x")
     asked = []

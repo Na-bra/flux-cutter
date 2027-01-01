@@ -5218,3 +5218,42 @@ direction)` is `move_picked_video` over `self._folder.videos` instead of
 remapping (§69). `_set_payload()` (`inSet`) lists the folder's videos in
 order. `onFolderScanned` and every move carry it, and `drawPicks` draws it
 only in the folder view, without the × (a folder's set is the folder).
+
+## 74. A damaged video is passed over, by name
+
+A run of bad bytes mid-file (an interrupted download or copy) makes PyAV
+raise `av.InvalidDataError` out of `container.decode`. `extract_frames` let
+it escape, and it is a `ValueError`, not `VideoLoadError`/`CutterError`/
+`OSError`, so `folder._scan_each` and `run_batch` didn't pass over the
+video: one damaged episode stopped the whole folder scan or batch. The
+window said only "Scan failed. [Errno 1094995529] Invalid data found when
+processing input", with no file name. ffmpeg decodes past the same damage
+(319 of 360 frames on the 12 s repro clip).
+
+- `_iter_sampled_frames` turns an `av.FFmpegError` from the decoder into
+  `FrameExtractionError("<name> is damaged at m:ss and can't be read past
+  there.")`, chained to the original. `m:ss` is the last frame decoded.
+- `FrameExtractionError` is now a `VideoLoadError`. Every `except
+  VideoLoadError` in the app means "this video can't be used; say so or pass
+  it over" (folder scan, batch, the CLI commands, relocating a source), and
+  nothing caught `FrameExtractionError` itself.
+- `extract_frames(..., name=)`: a container opened from a held descriptor
+  (`VideoSource.open`) is called "4" by PyAV, so the worker passes
+  `source.path.name`. Without a name, a container whose name is a real file
+  uses it, and anything else says "The video".
+
+Not changed: the scan still stops at the damage instead of decoding past it
+the way players do. Whether a scan with a gap should be kept, and whether
+the window should say so, is for the user to decide. Shot finding
+(`shots._first_frame_of`), card pictures (`worker._decode_from`) and export
+(`cutter`) still raise PyAV's error on damaged bytes. None of them reads
+past the point where the scan stopped. The folder's fingerprint pass already
+catches everything (`folder.py`, `except Exception`).
+
+Tests: `test_frames.py` (a generated mpeg4 clip with a tenth zeroed, marked
+`runs_without_assets`, and a fake container for the naming), `test_folder.py`
+and `test_batch.py` (a damaged video passed over, the rest scanned). All
+four fail on the old code. Checked in WebKit against the real Bridge: the
+single scan says "Scan failed. e2.mp4 is damaged at 0:06 and can't be read
+past there."; the folder scan shows e1 and e3 and "Could not read 1 video:
+e2.mp4 (...)".
