@@ -110,9 +110,9 @@ def test_every_video_is_scanned_and_a_bad_one_is_passed_over(tmp_path, monkeypat
     assert fingerprinted == [True, True, True]
 
 
-def test_a_damaged_video_is_passed_over_and_the_rest_are_scanned(tmp_path, monkeypatch):
-    """A damaged stretch used to raise PyAV's own error, which this did not
-    pass over: episode two stopped the season, and three was never read."""
+def test_a_video_with_no_picture_is_passed_over_and_the_rest_are_scanned(tmp_path, monkeypatch):
+    """FrameExtractionError is a VideoLoadError now, so this is passed over
+    by name like any video that can't be read; it used to stop the folder."""
     from app.video.frames import FrameExtractionError
 
     for name in ("e1.mp4", "e2.mp4", "e3.mp4"):
@@ -120,7 +120,7 @@ def test_a_damaged_video_is_passed_over_and_the_rest_are_scanned(tmp_path, monke
 
     def fake_scan(path, **kwargs):
         if path.name == "e2.mp4":
-            raise FrameExtractionError("e2.mp4 is damaged at 0:06 and can't be read past there.")
+            raise FrameExtractionError("The container does not contain a video stream.")
         return result(path.name)
 
     monkeypatch.setattr(folder_module, "scan", fake_scan)
@@ -129,7 +129,7 @@ def test_a_damaged_video_is_passed_over_and_the_rest_are_scanned(tmp_path, monke
 
     assert [r.video_path.name for r in scanned.videos] == ["e1.mp4", "e3.mp4"]
     assert scanned.skipped == [
-        (tmp_path / "e2.mp4", "e2.mp4 is damaged at 0:06 and can't be read past there.")
+        (tmp_path / "e2.mp4", "The container does not contain a video stream.")
     ]
 
 

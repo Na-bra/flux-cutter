@@ -160,6 +160,18 @@ class FakeContainer:
     def decode(self, stream):
         return (FakeFrame(t) for t in self._times)
 
+    def demux(self, stream):
+        # One frame a packet, which is what decoding past damage reads.
+        return (FakePacket(frame) for frame in self.decode(stream))
+
+
+class FakePacket:
+    def __init__(self, frame):
+        self._frame = frame
+
+    def decode(self):
+        return [self._frame]
+
 
 def sampled_times(times, sample_interval):
     return [t for t, _ in extract_frames(FakeContainer(times), sample_interval)]
@@ -298,15 +310,14 @@ def test_skipping_changes_nothing_on_all_intra_footage(video_container):
 # ------------------------------------------------------- a damaged stretch
 #
 # A run of bad bytes mid-file, as an interrupted download or copy leaves.
-# PyAV raises its own InvalidDataError there, which no caller treated as
-# "this video can't be read": one damaged episode stopped a whole folder
-# scan with "[Errno 1094995529] Invalid data found when processing input".
+# PyAV raised its own InvalidDataError there and the scan stopped, taking a
+# whole folder scan with it. Now it reads on past, as a player does.
 
 
 def _damaged_clip(path: Path) -> Path:
     """Five seconds of noise at 24 fps, with a tenth of the file zeroed
-    halfway. mpeg4 is in every FFmpeg build, and its decoder gives up on
-    the zeroed run rather than concealing it."""
+    halfway. mpeg4 is in every FFmpeg build, and its decoder refuses the
+    zeroed packets rather than concealing them."""
     import av
 
     with av.open(str(path), "w") as out:
@@ -328,46 +339,62 @@ def _damaged_clip(path: Path) -> Path:
 
 
 @pytest.mark.runs_without_assets
-def test_a_damaged_stretch_says_which_video_and_where(tmp_path):
-    from app.video.loader import VideoLoadError
+def test_sampling_reads_on_past_a_damaged_stretch_and_says_where(tmp_path):
+    import av
 
     clip = _damaged_clip(tmp_path / "episode 2.mp4")
-    seen = []
+    with av.open(str(clip)) as container:
+        with pytest.raises(av.InvalidDataError):
+            list(container.decode(video=0))
+
+    damaged = []
     with load_video(clip) as container:
-        with pytest.raises(FrameExtractionError) as raised:
-            for timestamp, _ in extract_frames(container, sample_interval=0.5):
-                seen.append(timestamp)
+        seen = [t for t, _ in extract_frames(container, sample_interval=0.5, damaged=damaged)]
 
-    # What came before the damage was read; the error says where it stopped.
-    assert seen and seen[-1] < 5.0
-    assert str(raised.value) == f"episode 2.mp4 is damaged at 0:0{int(seen[-1])} and can't be read past there."
-    # The kind of error a folder scan and a batch already pass over.
-    assert isinstance(raised.value, VideoLoadError)
-
-
-class DamagedContainer(FakeContainer):
-    """Decodes some frames, then fails the way PyAV does on bad bytes."""
-
-    name = "4"  # what PyAV calls a container opened from a descriptor
-
-    def decode(self, stream):
-        import av
-
-        def frames():
-            yield from (FakeFrame(t) for t in self._times)
-            raise av.InvalidDataError(1094995529, "Invalid data found when processing input")
-
-        return frames()
+    assert len(damaged) == 1
+    last_good, next_good = damaged[0]
+    assert 0 < last_good < next_good < 5.0
+    # Samples on both sides of it, and none from inside it.
+    assert any(t <= last_good for t in seen) and any(t >= next_good for t in seen)
+    assert not any(last_good < t < next_good for t in seen)
+    assert seen[-1] > 4.0
 
 
 @pytest.mark.runs_without_assets
-def test_a_damaged_video_is_named_by_the_caller_when_the_container_cannot_say():
-    times = [i / 2 for i in range(150)]  # to 74.5 s
+def test_an_undamaged_video_reports_nothing(tmp_path):
+    import av
 
-    with pytest.raises(FrameExtractionError) as unnamed:
-        list(extract_frames(DamagedContainer(times), sample_interval=1.0))
-    with pytest.raises(FrameExtractionError) as named:
-        list(extract_frames(DamagedContainer(times), sample_interval=1.0, name="e2.mp4"))
+    clip = tmp_path / "fine.mp4"
+    with av.open(str(clip), "w") as out:
+        stream = out.add_stream("mpeg4", rate=24)
+        stream.width = stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        for _ in range(48):
+            frame = av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), dtype=np.uint8), format="rgb24")
+            for packet in stream.encode(frame):
+                out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
 
-    assert str(unnamed.value) == "The video is damaged at 1:14 and can't be read past there."
-    assert str(named.value) == "e2.mp4 is damaged at 1:14 and can't be read past there."
+    damaged = []
+    with load_video(clip) as container:
+        seen = [t for t, _ in extract_frames(container, sample_interval=0.5, damaged=damaged)]
+
+    assert damaged == [] and len(seen) == 4
+
+
+@pytest.mark.runs_without_assets
+def test_the_damage_is_said_plainly():
+    from app.video.frames import describe_damage
+
+    assert describe_damage("e2.mp4", []) is None
+    assert describe_damage("e2.mp4", [(6.83, 8.13)]) == (
+        "e2.mp4 is damaged at 0:06\u20130:08; that part couldn't be read, "
+        "so it has no faces and a reel leaves it out."
+    )
+    assert describe_damage("e2.mp4", [(3725.0, None)]).startswith("e2.mp4 is damaged from 1:02:05 to the end;")
+    many = describe_damage("e2.mp4", [(1, 2), (61, 63), (121, 122), (181, 183)])
+    assert many == (
+        "e2.mp4 is damaged at 0:01\u20130:02, at 1:01\u20131:03 and 2 more places; those parts "
+        "couldn't be read, so they have no faces and a reel leaves them out."
+    )

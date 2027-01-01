@@ -487,10 +487,12 @@ def exact_cut(container, stream, lo: float, hi: float) -> float | None:
     None when the interval holds no single clear cut. The container must
     decode every frame -- not one narrowed by `skip_nonreference_frames`.
     """
+    from app.video.frames import decode_past_damage
+
     container.seek(int(lo / stream.time_base), stream=stream)
     previous = None
     changes: list[tuple[float, float]] = []
-    for frame in container.decode(stream):
+    for frame in decode_past_damage(container, stream):
         if frame.time is None or frame.time < lo - 1e-6:
             continue
         if frame.time > hi + 1e-6:

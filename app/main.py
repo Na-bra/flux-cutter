@@ -53,7 +53,7 @@ from app.video.repeats import (
     keep_collected,
     without_repeats,
 )
-from app.video.frames import extract_frames
+from app.video.frames import describe_damage, extract_frames
 from app.video.loader import (
     SUPPORTED_EXTENSIONS,
     VideoLoadError,
@@ -587,8 +587,9 @@ def scan_or_reuse(
     prints = collector_for(video_path, fingerprint_dir()) if fingerprint else None
 
     started = time.monotonic()
+    damaged: list = []
     result = run_identity_pipeline(
-        extract_frames(container, sample_interval=sample_interval, watch=prints),
+        extract_frames(container, sample_interval=sample_interval, watch=prints, damaged=damaged),
         confidence_threshold=confidence_threshold,
         padding_ratio=padding_ratio,
         similarity_threshold=similarity_threshold,
@@ -619,7 +620,11 @@ def scan_or_reuse(
         created_at=time.time(),
         scan_seconds=scan_seconds,
         video=Path(video_path).name,
+        damaged=damaged,
     )
+    note = describe_damage(Path(video_path).name, damaged)
+    if note:
+        print(note)
 
     # Only worth keeping if there is something in it. A scan that found no
     # frames is a video that could not be read, and storing that would
@@ -832,6 +837,9 @@ class ExportPlan:
     selected_group: FaceIdentityGroup
     intervals: list
     segments: list
+    # Where the scan found the video damaged; the reel skips these
+    # (app/video/cutter.Clip).
+    damaged: tuple = ()
 
     @property
     def seconds(self) -> float:
@@ -916,6 +924,7 @@ def plan_export(
         selected_group=selected_group,
         intervals=intervals,
         segments=segments,
+        damaged=tuple(scan.damaged),
     )
 
 
@@ -1024,6 +1033,7 @@ def run_export(
         quality=quality,
         include_audio=include_audio,
         on_segment=report,
+        damaged=plan.damaged,
     )
 
     total_duration = time.monotonic() - start_time
@@ -1457,7 +1467,7 @@ def _run_combined(
         print(f"Encoding {sum(p.seconds for p in usable):.1f}s from {len(usable)} video(s)...")
         try:
             export = cut_clips(
-                [Clip(plan.video_path, plan.segments) for plan in usable],
+                [Clip(plan.video_path, plan.segments, plan.damaged) for plan in usable],
                 combine_path,
                 on_clip=lambda index, total, path: print(f"  [{index + 1}/{total}] {path.name}"),
                 **cut_settings,
