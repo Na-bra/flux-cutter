@@ -165,6 +165,16 @@ def test_a_kept_scan_comes_back_the_same():
     assert [g.group_id for g in back.groups] == [1, 2]
 
 
+def test_where_a_video_is_damaged_is_kept_with_its_scan():
+    """So a reel cut from the reopened scan still skips it, and the window
+    still says so. A scan kept before this has none, and reads as none."""
+    scans.save("key", a_scan(damaged=[(6.83, 8.13), (70.0, None)]))
+    scans.save("older", a_scan())
+
+    assert scans.load("key").damaged == [(6.83, 8.13), (70.0, None)]
+    assert scans.load("older").damaged == []
+
+
 def test_every_observation_survives_intact():
     scans.save("key", a_scan())
 

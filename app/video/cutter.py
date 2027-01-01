@@ -48,6 +48,7 @@ from pathlib import Path
 import av
 import numpy as np
 
+from app.video.frames import decode_past_damage
 from app.video.loader import VideoLoadError
 from app.video.source import VideoSource
 from app.video.timeline import AppearanceInterval
@@ -72,10 +73,46 @@ class CutResult:
 
 @dataclass(frozen=True)
 class Clip:
-    """One video's part of a reel: the file and the spans to take from it."""
+    """One video's part of a reel: the file and the spans to take from it.
+
+    `damaged` is where the scan found the video damaged, as (last good
+    frame, next good frame or None) from `frames.decode_past_damage`. The
+    reel skips those stretches: a cut across one becomes the pieces either
+    side of it.
+    """
 
     video: Path | VideoSource
     segments: list[AppearanceInterval]
+    damaged: tuple = ()
+
+
+# A piece of a cut left this short beside a damaged stretch is dropped: a
+# flash of a few frames says nothing and reads as a glitch.
+SHORTEST_PIECE_BESIDE_DAMAGE = 0.5
+
+
+def around_damage(segments: list[AppearanceInterval], damaged) -> list[AppearanceInterval]:
+    """The segments with every damaged stretch taken out of them.
+
+    The frames between a stretch's last good frame and its next good one
+    could not be decoded. Cutting across them made the reel's picture fall
+    behind its sound, so the cut stops at the last good frame and starts
+    again at the next.
+    """
+    pieces = list(segments)
+    for last_good, next_good in damaged:
+        resume = float("inf") if next_good is None else next_good
+        kept = []
+        for segment in pieces:
+            if segment.end_time <= last_good or segment.start_time >= resume:
+                kept.append(segment)
+                continue
+            if last_good - segment.start_time >= SHORTEST_PIECE_BESIDE_DAMAGE:
+                kept.append(AppearanceInterval(segment.start_time, last_good))
+            if segment.end_time - resume >= SHORTEST_PIECE_BESIDE_DAMAGE:
+                kept.append(AppearanceInterval(resume, segment.end_time))
+        pieces = kept
+    return pieces
 
 
 @dataclass(frozen=True)
@@ -571,6 +608,7 @@ def cut_segments(
     include_audio: bool = True,
     on_segment: Callable[[int, int, AppearanceInterval], None] | None = None,
     trim_slivers: bool = True,
+    damaged=(),
 ) -> CutResult:
     """
     Cuts each segment out of the source and writes them as one reel.
@@ -590,6 +628,8 @@ def cut_segments(
         include_audio: Whether to carry the source audio through.
         on_segment: Called as (index, total, segment) after each segment is
             written. Raising from it aborts the cut.
+        damaged: Where the scan found the video damaged; the reel skips
+            those stretches (see Clip).
 
     Returns:
         A CutResult describing what was written.
@@ -600,7 +640,7 @@ def cut_segments(
     if not segments:
         raise CutterError("No segments to export.")
     return cut_clips(
-        [Clip(video, segments)],
+        [Clip(video, segments, tuple(damaged))],
         output_path,
         video_encoder=video_encoder,
         audio_encoder=audio_encoder,
@@ -805,16 +845,18 @@ def cut_clips(
             cannot be read, or the videos cannot share one reel.
     """
     given = list(clips)
-    clips = [clip for clip in given if clip.segments]
-    if not clips:
-        raise CutterError("No segments to export.")
-    for clip in clips:
+    for clip in given:
         for earlier, later in zip(clip.segments, clip.segments[1:]):
             if later.start_time < earlier.end_time:
                 raise CutterError(
                     "Segments overlap; pass them through merge_for_export first so "
                     "the joined output does not repeat footage."
                 )
+    # What is cut from each video: its segments, minus any damaged stretch.
+    pieces = {id(clip): around_damage(clip.segments, clip.damaged) for clip in given}
+    clips = [clip for clip in given if pieces[id(clip)]]
+    if not clips:
+        raise CutterError("No segments to export.")
 
     profiles = [probe_clip(clip.video, include_audio) for clip in clips]
     picture = profiles[0]
@@ -833,7 +875,7 @@ def cut_clips(
 
     started = time.monotonic()
     exported_seconds = 0.0
-    total = sum(len(clip.segments) for clip in clips)
+    total = sum(len(pieces[id(clip)]) for clip in clips)
     index = 0
     per_clip = {id(clip): 0.0 for clip in given}
 
@@ -877,7 +919,7 @@ def cut_clips(
                     else profile.frame_rate
                 )
 
-                for segment in clip.segments:
+                for segment in pieces[id(clip)]:
                     written = _write_segment(
                         source,
                         source_video,
@@ -1080,7 +1122,10 @@ def _write_segment(
             put(converted, int(due) - written_here)
         return 1
 
-    for frame in source.decode(*streams):
+    # Past damaged bytes rather than stopped by them. The cut has been kept
+    # off any damaged stretch the scan found (around_damage); this is for
+    # damage the scan's lighter decode never met.
+    for frame in decode_past_damage(source, *streams):
         if frame.time is None:
             continue
 

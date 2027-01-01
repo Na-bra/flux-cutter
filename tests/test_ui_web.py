@@ -2428,6 +2428,34 @@ def test_not_them_keeps_that_name_off_that_card(bridge):
     assert declined["people"][0]["suggestion"] is None
 
 
+def test_a_scan_read_past_damage_says_where(bridge):
+    import dataclasses
+
+    result = dataclasses.replace(make_scan_result("/videos/e2.mp4"), damaged=[(6.83, 8.13)])
+
+    payload = bridge._scan_payload(result)
+
+    assert payload["damage"] == (
+        "e2.mp4 is damaged at 0:06\u20130:08; that part couldn't be read, "
+        "so it has no faces and a reel leaves it out."
+    )
+    assert bridge._scan_payload(make_scan_result())["damage"] is None
+
+
+def test_the_folder_says_which_of_its_videos_are_damaged(with_folder):
+    import dataclasses
+
+    videos = with_folder._folder.videos
+    videos[1] = dataclasses.replace(videos[1], damaged=[(6.83, 8.13)])
+
+    drawn = with_folder._cast_payload()
+
+    assert drawn["damaged"] == [
+        "e2.mp4 is damaged at 0:06\u20130:08; that part couldn't be read, "
+        "so it has no faces and a reel leaves it out."
+    ]
+
+
 def test_a_person_in_a_folder_is_offered_a_name_from_elsewhere(with_folder):
     _library_knows("Lead", [1, 0, 0])
 

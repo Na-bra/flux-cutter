@@ -680,7 +680,7 @@ def export_cast(
         except CutterError as error:
             left_out.append((result.video_path, str(error)))
             continue
-        usable.append(Clip(source, segments))
+        usable.append(Clip(source, segments, tuple(result.damaged)))
 
     if not usable:
         raise CutterError(f"{person.label} has nothing to cut in these videos.")

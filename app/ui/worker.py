@@ -59,7 +59,7 @@ from app.video.export import (
     DEFAULT_MIN_SEGMENT_SECONDS,
     merge_for_export,
 )
-from app.video.frames import extract_frames
+from app.video.frames import decode_past_damage, extract_frames
 from app.video.loader import get_video_info, load_video, use_threaded_decoding
 from app.video.repeats import collector_for, fingerprint_dir, keep_collected
 from app.video.timeline import AppearanceInterval, build_appearance_intervals
@@ -285,6 +285,9 @@ class ScanResult:
     # this scan, or kept from an earlier one of the same footage. None when
     # not known yet -- `find_shots` finds them.
     shots: list | None = None
+    # Where the video is damaged: the scan read past these stretches, and a
+    # reel cut from it skips them (app/video/frames.decode_past_damage).
+    damaged: list = field(default_factory=list)
 
     def close(self) -> None:
         """Releases the footage handle. Safe to call more than once."""
@@ -416,7 +419,7 @@ def scan(
     else:
         try:
             prints = collector_for(video_path, fingerprint_dir()) if fingerprint else None
-            result, duration, resolved_min_detections, shots = _scan_footage(
+            result, duration, resolved_min_detections, shots, damaged = _scan_footage(
                 source, settings, cancel, on_progress, prints
             )
         except BaseException:
@@ -438,6 +441,7 @@ def scan(
             created_at=time.time(),
             scan_seconds=time.monotonic() - started,
             video=video_path.name,
+            damaged=damaged,
         )
         # A cancelled scan raises out of _scan_footage above, so anything
         # reaching here ran to the end of the footage and is complete.
@@ -466,6 +470,7 @@ def scan(
         source=source,
         reused=kept is not None,
         original_seconds=scan.scan_seconds,
+        damaged=list(scan.damaged),
         shots=(
             shots
             if kept is None
@@ -616,10 +621,14 @@ def _scan_footage(source, settings, cancel, on_progress, prints=None):
         # Where the camera cuts, from the frames the scan reads anyway: a
         # scene pack is built from whole shots (app/video/scenepack.py).
         shots = ShotDetector()
+        damaged: list = []
         frames = _shot_fed(
             _tracked_frames(
                 extract_frames(
-                    container, sample_interval=settings.sample_interval, watch=prints
+                    container,
+                    sample_interval=settings.sample_interval,
+                    watch=prints,
+                    damaged=damaged,
                 ),
                 total_frames,
                 cancel,
@@ -658,7 +667,7 @@ def _scan_footage(source, settings, cancel, on_progress, prints=None):
     if _same_footage(source, source.path):
         keep_shots(source.path, settings.sample_interval, found)
 
-    return result, duration, resolved_min_detections, found
+    return result, duration, resolved_min_detections, found, damaged
 
 
 def _same_footage(source, path: Path) -> bool:
@@ -932,7 +941,9 @@ def _sought(scan_result: "ScanResult", timestamps: list[float], width: int):
 
 
 def _decode_from(container, stream, wanted: float, width: int):
-    for frame in container.decode(stream):
+    # Past damaged bytes, as the scan read past them: a picture due just
+    # after a damaged stretch is still there to be had.
+    for frame in decode_past_damage(container, stream):
         if frame.time is None:
             continue
         # The first frame at or after the target. Seeking lands on the
@@ -1082,6 +1093,7 @@ def export(
         include_audio=settings.include_audio,
         on_segment=report,
         trim_slivers=trim_slivers,
+        damaged=scan_result.damaged,
     )
 
 
