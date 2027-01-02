@@ -796,7 +796,7 @@ def two_people(monkeypatch):
 
     def fake_scan_footage(source, settings, cancel, on_progress, prints=None):
         groups = [made(1.0, 0, [1.0] + [0.0] * 511), made(2.0, 200, [0.0, 1.0] + [0.0] * 510)]
-        return FakePipelineResult(groups), 120.0, 3, []
+        return FakePipelineResult(groups), 120.0, 3, [], []
 
     monkeypatch.setattr(worker_module, "_scan_footage", fake_scan_footage)
     monkeypatch.setattr(worker_module, "fetch_models", lambda **kwargs: None)
