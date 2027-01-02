@@ -3,6 +3,7 @@
 One page per change, newest first: what it does, why, what it means for your
 videos and kept scans, the numbers before and after, and how to undo it.
 
+- [2027-01-02 — A second test that failed now and then on a busy machine no longer does](2027-01-02-racy-tab-export-test.md)
 - [2027-01-01 — A test that failed now and then on a busy machine no longer does](2027-01-01-racy-export-test.md)
 - [2027-01-01 — A damaged video is scanned past the damage, and says where it is](2027-01-01-damaged-video.md)
 - [2026-12-05 — Names carry over between videos by themselves](2026-12-05-names-carry-over.md)
