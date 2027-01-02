@@ -5,6 +5,7 @@ videos and kept scans, the numbers before and after, and how to undo it.
 
 - [2027-01-01 — A test that failed now and then on a busy machine no longer does](2027-01-01-racy-export-test.md)
 - [2027-01-01 — A damaged video is scanned past the damage, and says where it is](2027-01-01-damaged-video.md)
+- [2026-12-05 — Names carry over between videos by themselves](2026-12-05-names-carry-over.md)
 - [2026-12-04 — One Video view for one video or several, and the type asked at Scan](2026-12-04-one-video-view.md)
 - [2026-12-04 — FluxCutter is under the MIT License](2026-12-04-mit-license.md)
 - [2026-11-30 — Every video you scan keeps its cards, in a tab of its own](2026-11-30-video-tabs.md)

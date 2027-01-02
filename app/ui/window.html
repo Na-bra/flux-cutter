@@ -1268,7 +1268,11 @@
     if (r.reason) status("<b>" + esc(r.reason) + "</b>");
   });
 
-  window.onStatus = (d) => status("<b>" + d.text + "</b>");
+  window.onStatus = (d) => {
+    status("<b>" + d.text + "</b>");
+    // A scan behind another tab named people: their video counts changed.
+    if (d.named) pywebview.api.named_people().then(drawLibrary);
+  };
   window.onScanProgress = (d) => {
     setBar(d.fraction);
     $("statusTime").textContent = clock(d.timestamp);
@@ -1322,13 +1326,23 @@
         ? "<b>Reused an earlier scan.</b> " + Math.round(d.originalSeconds) + "s of work skipped \u2014 "
         : "<b>Scan complete.</b> ") +
       d.people.length + " people in " + d.frames + " sampled frames." +
-      (d.damage ? " " + esc(d.damage) : "")
+      (d.damage ? " " + esc(d.damage) : "") + namedNote(d.named)
     );
     state.drawn.video = d;
     drawPeople(d);
     showScanMeta(d);
     titleGallery();
+    if (d.named && d.named.length) pywebview.api.named_people().then(drawLibrary);
   };
+
+  // Names from other videos that went on cards by themselves (#77), said
+  // once so a name nobody typed here is not a surprise.
+  function namedNote(names) {
+    if (!names || !names.length) return "";
+    const listed = names.length === 1 ? names[0]
+      : names.slice(0, -1).join(", ") + " and " + names[names.length - 1];
+    return " <b>Named " + esc(listed) + ", as in your other videos.</b>";
+  }
 
   // The heading names the video on screen -- "Who's in ep2.mp4" -- since
   // with a tab per episode the cards can look the same from one to the next.
@@ -1339,8 +1353,17 @@
     $("galleryTitle").textContent = name ? "Who's in " + name : "Who's in this video";
   }
 
+  // Names that went on by themselves stay said under the cards for as long
+  // as they are on one: the status line is soon the next scan's (#77).
+  function metaLine(d) {
+    const auto = d.autoNamed || [];
+    return "sorted by screen time" + (!auto.length ? ""
+      : " \u00b7 " + (auto.length === 1 ? auto[0] : auto.slice(0, -1).join(", ") + " and " + auto[auto.length - 1])
+        + " named from your other videos");
+  }
+
   function showScanMeta(d) {
-    $("galleryMeta").textContent = "sorted by screen time";
+    $("galleryMeta").textContent = metaLine(d);
     const u = $("unassigned");
     u.hidden = false;
     u.innerHTML = "<b>" + d.unassigned + " detections unassigned</b> — below the screen-time cutoff, or rejected as non-faces. Nothing is discarded.";
@@ -1434,6 +1457,10 @@
     }
     drawPeople(r.video);
     showScanMeta(r.video);
+    if (r.named && r.named.length) {
+      status(namedNote(r.named).trim());
+      drawLibrary(await pywebview.api.named_people());
+    }
     if (!r.selection) {
       $("foot").textContent = "Choose a person to export.";
       showMaximum(null);
@@ -1450,6 +1477,7 @@
   }
 
   function drawPeople(d) {
+    if ("autoNamed" in d) $("galleryMeta").textContent = metaLine(d);
     state.people = d.people;
     state.selected = [];
     $("reportBtn").hidden = true;

@@ -328,3 +328,166 @@ def test_a_face_whose_scan_is_gone_is_looked_for_once():
 
     assert loads == ["pruned"]
     assert library.find("Henry").pictures == ()
+
+
+# ------------------------------------------------- naming without asking (#77)
+#
+# Live action's cut-offs: named at 0.60, a split card offered from the
+# floor. face(1, 0.3, 0, 0) scores 0.958 against A, face(1, 1.5, 0, 0) 0.555.
+
+AUTOMATIC, SAME_PERSON = 0.60, 0.35
+
+
+def matched(groups, people, **options):
+    return library.match(groups, FLOOR, AUTOMATIC, SAME_PERSON, people=people, **options)
+
+
+def test_a_character_split_over_two_cards_is_named_on_the_best_one():
+    """The bug: both cards look like Jamie, so the old rule offered neither."""
+    groups = [card(A), card(face(1, 0.3, 0, 0))]
+    people = [person("Jamie", A)]
+    assert suggest(groups, FLOOR, people=people) == []
+
+    found = matched(groups, people)
+
+    assert [(s.card, s.name) for s in found.named] == [(0, "Jamie")]
+    assert [(s.card, s.name) for s in found.offered] == [(1, "Jamie")]
+
+
+def test_everyone_clear_is_named_at_once():
+    found = matched([card(B), card(A)], [person("Jamie", A), person("Sam", B)])
+
+    assert [(s.card, s.name) for s in found.named] == [(0, "Sam"), (1, "Jamie")]
+    assert found.offered == []
+
+
+def test_a_looser_match_is_only_offered():
+    found = matched([card(face(1, 1.5, 0, 0))], [person("Jamie", A)])
+
+    assert found.named == []
+    assert [(s.card, s.name) for s in found.offered] == [(0, "Jamie")]
+
+
+def test_a_card_two_named_people_both_fit_is_neither_named_nor_offered():
+    found = matched([card(A)], [person("Jamie", A), person("Sam", face(1, 0.1, 0, 0))])
+
+    assert found.named == [] and found.offered == []
+
+
+def test_someone_not_in_the_video_names_nobody():
+    found = matched([card(C), card(B)], [person("Jamie", A)])
+
+    assert found.named == [] and found.offered == []
+
+
+def test_a_name_said_not_to_be_them_stays_off_that_card():
+    found = matched([card(A)], [person("Jamie", A)], refused={(0, "jamie")})
+
+    assert found.named == [] and found.offered == []
+
+
+def test_a_card_of_tiny_faces_is_offered_rather_than_named():
+    found = matched([card(A)], [person("Jamie", A)], small={0})
+
+    assert found.named == []
+    assert [(s.card, s.name) for s in found.offered] == [(0, "Jamie")]
+
+
+def test_a_name_already_on_a_card_is_offered_on_their_other_cards():
+    found = matched([card(A, "Jamie"), card(face(1, 0.3, 0, 0))], [person("Jamie", A)])
+
+    assert found.named == []
+    assert [(s.card, s.name) for s in found.offered] == [(1, "Jamie")]
+
+
+def test_a_card_more_like_someone_named_here_is_not_offered_another_name():
+    """Sam is on a card already, and this one looks more like Sam than Jamie."""
+    groups = [card(B, "Sam"), card(face(0.6, 1, 0, 0))]
+
+    found = matched(groups, [person("Jamie", A), person("Sam", B)])
+
+    assert [(s.card, s.name) for s in found.offered] == [(1, "Sam")]
+
+
+def test_a_face_of_the_wrong_length_is_left_out_not_fatal():
+    """Three-number faces from a test once reached a real library, and every
+    live-action suggestion failed on them. Now they are skipped."""
+    library.remember("scan-1", [card(A, "Jamie")])
+    library.remember("scan-2", [card(B, "Sam")])
+    stray = library._read()
+    stray["arcface-w600k-r50\nstray"] = {"name": "Stray", "space": SPACE, "faces": {"x": [1.0, 0.0, 0.0]}}
+    library._write(stray)
+
+    assert [p.name for p in known()] == ["Jamie", "Sam"]
+    found = suggest([card(face(1, 0.05, 0, 0))], FLOOR)
+    assert [s.name for s in found] == ["Jamie"]
+
+
+def test_a_card_of_tiny_faces_does_not_hold_back_the_person_s_real_card():
+    """The tiny card is their best match, so it used to decide: neither card
+    was named, and often neither was even offered. Both ask now."""
+    found = matched([card(A), card(face(1, 0.3, 0, 0))], [person("Jamie", A)], small={0})
+
+    assert found.named == []
+    assert [(s.card, s.name) for s in found.offered] == [(0, "Jamie"), (1, "Jamie")]
+
+
+def test_clearing_a_name_does_not_move_it_to_their_other_card():
+    """A wrong name cleared on the best card went, by itself, onto the same
+    wrong person's next card. It is only asked about there."""
+    groups = [card(A), card(face(1, 0.3, 0, 0))]
+
+    found = matched(groups, [person("Jamie", A)], refused={(0, "jamie")})
+
+    assert found.named == []
+    assert [(s.card, s.name) for s in found.offered] == [(1, "Jamie")]
+
+
+def test_opening_a_scan_again_names_nobody_new():
+    """Jamie is named on a card Sam also fits. Sam's best card is that one,
+    so his runner-up is asked about -- then and on every later look, now
+    that the card Sam lost is no longer left out as already named."""
+    people = [person("Jamie", A), person("Sam", B)]
+    shared = face(0.75, 0.65, np.sqrt(1 - 0.75**2 - 0.65**2), 0)
+    his = face(0.37, 0.62, np.sqrt(1 - 0.37**2 - 0.62**2), 0)
+
+    first = matched([card(shared), card(his)], people)
+    again = matched([card(shared, "Jamie"), card(his)], people)
+
+    assert [(s.card, s.name) for s in first.named] == [(0, "Jamie")]
+    assert [(s.card, s.name) for s in first.offered] == [(1, "Sam")]
+    assert again.named == []
+    assert [(s.card, s.name) for s in again.offered] == [(1, "Sam")]
+
+
+def test_a_name_cleared_is_not_replaced_by_another_name_for_the_same_face():
+    """Sam and Sammy: one face under two names. Clearing Sammy must not put
+    Sam on by itself; it can ask."""
+    people = [person("Sammy", A), person("Sam", face(1, 0.3, 0, 0))]
+
+    found = matched([card(A)], people, refused={(0, "sammy")})
+
+    assert found.named == []
+    assert [(s.card, s.name) for s in found.offered] == [(0, "Sam")]
+
+
+def test_saves_from_two_threads_at_once_lose_nothing():
+    """A scan arriving on the queue's thread and a "not them" on the page's
+    both read the library, change it and write it back; one used to lose."""
+    import threading
+
+    library.remember("scan-0", [card(A, "Jamie")])
+    threads = [
+        threading.Thread(target=library.decline, args=("Jamie", f"card-{i}")) for i in range(20)
+    ] + [
+        threading.Thread(target=library.remember, args=(f"scan-{i}", [card(B, "Sam")]))
+        for i in range(1, 21)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    people = library._read()
+    assert set(people[f"{SPACE}\njamie"]["declined"]) == {f"card-{i}" for i in range(20)}
+    assert len(people[f"{SPACE}\nsam"]["faces"]) == 20

@@ -1,7 +1,6 @@
 # One Video view for one video or several, and the type asked at Scan
 
-**Status:** on branch `claude/issue-73-one-video-view`, waiting for you to
-merge. Closes [#73](https://github.com/Na-bra/flux-cutter/issues/73). Built
+**Status:** merged into `main` (#76). Closes [#73](https://github.com/Na-bra/flux-cutter/issues/73). Built
 from the design agreed on 4 December, before any code was written.
 
 ## What changed
