@@ -123,10 +123,25 @@ once, and what it remembers about each.
   So a tab costs from about 3 MB to about 130 MB, depending on how many
   faces its video has; test_3, with 8,327, is the largest in the suite.
   Ten tabs of videos like these come to roughly 350 MB, and even ten videos
-  the size of test_3 stay under 1.3 GB. No limit on tabs is needed. The
-  animated episodes weren't measured: their saved scans are at other
-  settings, and scanning them fresh would have taken hours. With about
-  1,000 faces each, they'd come in at the small end of this table.
+  the size of test_3 stay under 1.3 GB. No limit on tabs is needed.
+
+  **The animated episodes**, measured the same way on 16 December, once
+  their saved scans existed at the window's default settings:
+
+  | Tabs open | Episode added | Faces on its cards | Memory held by the tabs |
+  |---|---|---|---|
+  | 1 | animation2 (28 min) | 807 | 22 MB |
+  | 2 | animation5 | 1,422 | 45 MB |
+  | 3 | animation6 | 1,316 | 69 MB |
+  | 4 | animation7 | 484 | 75 MB |
+  | 5 | animation8 | 1,013 | 89 MB |
+  | 6 | animation9 | 718 | 104 MB |
+
+  A half-hour episode's tab costs 6 to 24 MB, about 17 MB on average, so
+  ten of them come to roughly 170 MB. That's a little more per face than
+  live action (about 17 KB against 15 KB), because the animation model's
+  face fingerprints are larger. But an episode has far fewer faces than
+  test_3, so it sits at the small end of the first table.
 
 What I couldn't check: **the real window**. Please try it there — scan two
 videos one after the other, choose someone in the first while the second
