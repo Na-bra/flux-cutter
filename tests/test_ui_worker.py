@@ -183,6 +183,24 @@ def test_scan_settings_default_to_the_cli_defaults():
     assert settings.min_detections is None
 
 
+def test_a_reel_from_the_window_skips_where_the_video_is_damaged(tmp_path, monkeypatch):
+    """The scan keeps where it read past damaged bytes; the window's export
+    hands that to the cutter, which cuts around it."""
+    import app.ui.worker as worker_module
+    from app.ui.worker import ScanResult, export
+
+    handed = {}
+    monkeypatch.setattr(worker_module, "cut_segments", lambda *a, **k: handed.update(k))
+    result = ScanResult(
+        video_path=tmp_path / "e2.mp4", video_duration=60.0, sample_interval=0.5,
+        people=[person_at(10.0, 10.5, 11.0)], damaged=[(6.7, 9.37)],
+    )
+
+    export(result, result.people[0], tmp_path / "reel.mp4")
+
+    assert handed["damaged"] == [(6.7, 9.37)]
+
+
 def test_export_settings_default_to_a_portable_encoder():
     """The window may offer videotoolbox, but the setting itself stays portable."""
     assert ExportSettings().video_encoder == "libx264"
@@ -290,7 +308,7 @@ def scanned(monkeypatch):
             frame_index=1,
         )
         group.observations = [group.representative_observation]
-        return FakePipelineResult([group]), 120.0, 3, []
+        return FakePipelineResult([group]), 120.0, 3, [], []
 
     monkeypatch.setattr(worker_module, "_scan_footage", fake_scan_footage)
     monkeypatch.setattr(worker_module, "fetch_models", lambda **kwargs: None)

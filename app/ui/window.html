@@ -1325,7 +1325,8 @@
       (d.reused
         ? "<b>Reused an earlier scan.</b> " + Math.round(d.originalSeconds) + "s of work skipped \u2014 "
         : "<b>Scan complete.</b> ") +
-      d.people.length + " people in " + d.frames + " sampled frames." + namedNote(d.named)
+      d.people.length + " people in " + d.frames + " sampled frames." +
+      (d.damage ? " " + esc(d.damage) : "") + namedNote(d.named)
     );
     state.drawn.video = d;
     drawPeople(d);
@@ -1948,11 +1949,14 @@
     }
 
     const u = $("unassigned");
-    u.hidden = !d.skipped.length;
-    u.innerHTML = d.skipped.length
-      ? "<b>Could not read " + d.skipped.length + " video" + (d.skipped.length === 1 ? "" : "s") + ":</b> " +
-        d.skipped.map(s => esc(s.video) + " (" + esc(s.reason) + ")").join(", ")
-      : "";
+    const notes = [];
+    if (d.skipped.length) notes.push(
+      "<b>Could not read " + d.skipped.length + " video" + (d.skipped.length === 1 ? "" : "s") + ":</b> " +
+      d.skipped.map(s => esc(s.video) + " (" + esc(s.reason) + ")").join(", "));
+    // Videos scanned past damaged bytes: what they are missing, and where.
+    (d.damaged || []).forEach(note => notes.push(esc(note)));
+    u.hidden = !notes.length;
+    u.innerHTML = notes.join("<br>");
   }
 
   function drawQuestion(questions) {

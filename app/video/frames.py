@@ -3,9 +3,102 @@ from collections.abc import Iterator
 import av
 import numpy as np
 
+from app.video.loader import VideoLoadError
 
-class FrameExtractionError(Exception):
-    """Raised when frames cannot be extracted from a video."""
+
+class FrameExtractionError(VideoLoadError):
+    """Raised when frames cannot be extracted from a video.
+
+    A kind of VideoLoadError, so whatever passes over a video it can't read
+    -- a folder scan, a batch -- passes over this one too.
+    """
+
+
+def decode_past_damage(container, *streams, damaged: list | None = None):
+    """Decodes like `container.decode`, but carries on past damaged bytes.
+
+    A run of bad bytes mid-file (an interrupted download or copy) makes the
+    decoder refuse the packets it spoils. `container.decode` stops there
+    with InvalidDataError, which stopped a scan, a folder scan and an
+    export outright. A player skips those packets and plays on; so does
+    this.
+
+    What a player then shows is smeared until the next keyframe: every
+    picture after the damage is drawn from pictures that were lost, and the
+    decoder returns them without complaint (on the 12 s test clip, zeroed
+    at 6.8 s, only one of them is even marked corrupt). So after a refused
+    packet or a corrupt picture, a video's frames are dropped until its next
+    keyframe. Sound frames stand alone: a refused one costs only itself.
+
+    Each damaged stretch is added to `damaged` as (last good picture's time,
+    the keyframe decoding picked up again at) -- on the test clip, 6.7 to
+    9.37. The second is None when nothing good came after it, as when the
+    container itself is broken from there on and nothing after can be found.
+    """
+    packets = container.demux(*streams)
+    last_good = 0.0
+    broken: set[int] = set()  # video streams waiting for a keyframe
+    while True:
+        try:
+            packet = next(packets)
+        except StopIteration:
+            break
+        except av.FFmpegError:
+            if damaged is not None:
+                damaged.append((last_good, None))
+            return
+        try:
+            frames = packet.decode()
+        except av.FFmpegError:
+            if packet.stream.type == "video":
+                broken.add(packet.stream.index)
+            continue
+        for frame in frames:
+            if isinstance(frame, av.VideoFrame):
+                stream = packet.stream.index
+                if frame.is_corrupt:
+                    broken.add(stream)
+                    continue
+                if stream in broken:
+                    if not frame.key_frame:
+                        continue
+                    broken.discard(stream)
+                    if damaged is not None and frame.time is not None:
+                        damaged.append((last_good, float(frame.time)))
+                if frame.time is not None:
+                    last_good = float(frame.time)
+            yield frame
+    if broken and damaged is not None:
+        damaged.append((last_good, None))
+
+
+def describe_damage(name: str, damaged) -> str | None:
+    """One sentence saying where a video is damaged, or None if it isn't.
+
+    "e2.mp4 is damaged at 0:06-0:08; that part couldn't be read, so it has
+    no faces and a reel leaves it out."
+    """
+    if not damaged:
+        return None
+
+    def clock(seconds: float) -> str:
+        hours, rest = divmod(int(seconds), 3600)
+        return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
+
+    places = []
+    for last_good, next_good in damaged:
+        if next_good is None:
+            places.append(f"from {clock(last_good)} to the end")
+        elif clock(last_good) == clock(next_good):
+            places.append(f"at {clock(last_good)}")
+        else:
+            places.append(f"at {clock(last_good)}\u2013{clock(next_good)}")
+    if len(places) > 3:
+        places = places[:2] + [f"{len(places) - 2} more places"]
+    where = places[0] if len(places) == 1 else ", ".join(places[:-1]) + " and " + places[-1]
+    if len(damaged) == 1:
+        return f"{name} is damaged {where}; that part couldn't be read, so it has no faces and a reel leaves it out."
+    return f"{name} is damaged {where}; those parts couldn't be read, so they have no faces and a reel leaves them out."
 
 
 def skip_nonreference_frames(video_stream) -> bool:
@@ -49,6 +142,7 @@ def extract_frames(
     sample_interval: float = 1.0,
     skip_nonreference: bool = True,
     watch=None,
+    damaged: list | None = None,
 ) -> Iterator[tuple[float, np.ndarray]]:
     """
     Yields frames from a video at approximately regular time intervals.
@@ -85,6 +179,9 @@ def extract_frames(
             reached the end of the video, and not if it stops short. How
             a scan fingerprints the video for repeats without decoding
             it a second time (`repeats.FingerprintCollector`).
+        damaged: Given a list, each stretch the decoder had to skip is
+            added to it, as `decode_past_damage` describes. Sampling
+            carries on past them either way.
 
     Yields:
         (timestamp, frame) tuples, where timestamp is in seconds and frame
@@ -105,7 +202,7 @@ def extract_frames(
         raise FrameExtractionError("The container does not contain a video stream.")
 
     return _iter_sampled_frames(
-        container, video_stream, sample_interval, skip_nonreference, watch
+        container, video_stream, sample_interval, skip_nonreference, watch, damaged
     )
 
 
@@ -115,6 +212,7 @@ def _iter_sampled_frames(
     sample_interval: float,
     skip_nonreference: bool = True,
     watch=None,
+    damaged: list | None = None,
 ) -> Iterator[tuple[float, np.ndarray]]:
     """The decode loop itself, split out so validation above can stay eager."""
     next_sample_time = 0.0
@@ -132,7 +230,7 @@ def _iter_sampled_frames(
 
     try:
         container.seek(0)
-        for frame in container.decode(video_stream):
+        for frame in decode_past_damage(container, video_stream, damaged=damaged):
             if watch is not None:
                 watch.add(frame)
             timestamp = float(frame.time)

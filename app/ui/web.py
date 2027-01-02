@@ -87,6 +87,7 @@ from app.video.cutter import (
     export_format_for,
     probe_clip,
 )
+from app.video.frames import describe_damage
 from app.video.loader import PICKER_PATTERN, SUPPORTED_EXTENSIONS, VideoLoadError
 from app.video.source import SourceMismatch
 from app.video.timeline import format_timestamp
@@ -1122,6 +1123,7 @@ class Bridge:
                 {
                     "text": f"{video_path.name} is scanned: {people} "
                     f"{'person' if people == 1 else 'people'}. Its tab is ready."
+                    + (f" {note}" if (note := describe_damage(video_path.name, result.damaged)) else "")
                     + (f" {_named_note(named)}" if named else ""),
                     # The People panel counts their videos, so it is redrawn.
                     "named": bool(named),
@@ -1319,6 +1321,8 @@ class Bridge:
             # themselves and are still on one: said under the cards, where
             # the next scan in the queue cannot talk over it (#77).
             "autoNamed": self._auto_named(result),
+            # Where the scan read past damaged bytes, said with the scan.
+            "damage": describe_damage(result.video_path.name, result.damaged),
         }
 
     def _auto_named(self, result: ScanResult) -> list[str]:
@@ -2640,6 +2644,11 @@ class Bridge:
             "videos": [result.video_path.name for result in videos],
             "skipped": [
                 {"video": path.name, "reason": reason} for path, reason in self._folder.skipped
+            ],
+            "damaged": [
+                note
+                for result in videos
+                if (note := describe_damage(result.video_path.name, result.damaged))
             ],
             "selected": [p.index for p in self._cast_chosen],
         }
