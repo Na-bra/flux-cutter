@@ -224,6 +224,10 @@ class CachedScan:
     # reused so the saving is visible rather than merely felt.
     created_at: float = 0.0
     scan_seconds: float = 0.0
+    # Where the video was damaged and the scan read past it, as (last good
+    # frame, next good frame or None) -- app/video/frames.decode_past_damage.
+    # Kept so a reel cut from a reopened scan still skips them.
+    damaged: list = field(default_factory=list)
     # True once a person has merged, split or discarded a card. The
     # key still identifies the scan that produced this, but the groups
     # are no longer only what the clustering said -- and that is the
@@ -355,6 +359,7 @@ def save(key: str, scan: CachedScan) -> Path:
             None if scan.video_duration is None else float(scan.video_duration)
         ),
         "min_detections": int(scan.min_detections),
+        "damaged": [[float(a), None if b is None else float(b)] for a, b in scan.damaged],
         "edited": bool(scan.edited),
         "video": str(scan.video),
         "groups": manifest_groups,
@@ -468,6 +473,7 @@ def load(key: str) -> CachedScan | None:
         grouping_time=manifest["grouping_time"],
         video_duration=manifest["video_duration"],
         min_detections=manifest.get("min_detections", 0),
+        damaged=[(a, b) for a, b in manifest.get("damaged", [])],
         edited=manifest.get("edited", False),
         video=manifest.get("video", ""),
         created_at=manifest["created_at"],

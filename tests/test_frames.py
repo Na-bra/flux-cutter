@@ -160,6 +160,18 @@ class FakeContainer:
     def decode(self, stream):
         return (FakeFrame(t) for t in self._times)
 
+    def demux(self, stream):
+        # One frame a packet, which is what decoding past damage reads.
+        return (FakePacket(frame) for frame in self.decode(stream))
+
+
+class FakePacket:
+    def __init__(self, frame):
+        self._frame = frame
+
+    def decode(self):
+        return [self._frame]
+
 
 def sampled_times(times, sample_interval):
     return [t for t, _ in extract_frames(FakeContainer(times), sample_interval)]
@@ -293,3 +305,96 @@ def test_skipping_changes_nothing_on_all_intra_footage(video_container):
         container.close()
 
     assert skipped == exact
+
+
+# ------------------------------------------------------- a damaged stretch
+#
+# A run of bad bytes mid-file, as an interrupted download or copy leaves.
+# PyAV raised its own InvalidDataError there and the scan stopped, taking a
+# whole folder scan with it. Now it reads on past, as a player does.
+
+
+def _damaged_clip(path: Path) -> Path:
+    """Five seconds of noise at 24 fps, with a tenth of the file zeroed
+    halfway. mpeg4 is in every FFmpeg build, and its decoder refuses the
+    zeroed packets rather than concealing them."""
+    import av
+
+    with av.open(str(path), "w") as out:
+        stream = out.add_stream("mpeg4", rate=24)
+        stream.width = stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        noise = np.random.default_rng(0)
+        for _ in range(120):
+            picture = noise.integers(0, 255, (64, 64, 3), dtype=np.uint8)
+            for packet in stream.encode(av.VideoFrame.from_ndarray(picture, format="rgb24")):
+                out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
+    data = bytearray(path.read_bytes())
+    start, length = len(data) // 2, len(data) // 10
+    data[start:start + length] = bytes(length)
+    path.write_bytes(data)
+    return path
+
+
+@pytest.mark.runs_without_assets
+def test_sampling_reads_on_past_a_damaged_stretch_and_says_where(tmp_path):
+    import av
+
+    clip = _damaged_clip(tmp_path / "episode 2.mp4")
+    with av.open(str(clip)) as container:
+        with pytest.raises(av.InvalidDataError):
+            list(container.decode(video=0))
+
+    damaged = []
+    with load_video(clip) as container:
+        seen = [t for t, _ in extract_frames(container, sample_interval=0.5, damaged=damaged)]
+
+    assert len(damaged) == 1
+    last_good, next_good = damaged[0]
+    assert 0 < last_good < next_good < 5.0
+    # Samples on both sides of it, and none from inside it.
+    assert any(t <= last_good for t in seen) and any(t >= next_good for t in seen)
+    assert not any(last_good < t < next_good for t in seen)
+    assert seen[-1] > 4.0
+
+
+@pytest.mark.runs_without_assets
+def test_an_undamaged_video_reports_nothing(tmp_path):
+    import av
+
+    clip = tmp_path / "fine.mp4"
+    with av.open(str(clip), "w") as out:
+        stream = out.add_stream("mpeg4", rate=24)
+        stream.width = stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        for _ in range(48):
+            frame = av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), dtype=np.uint8), format="rgb24")
+            for packet in stream.encode(frame):
+                out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
+
+    damaged = []
+    with load_video(clip) as container:
+        seen = [t for t, _ in extract_frames(container, sample_interval=0.5, damaged=damaged)]
+
+    assert damaged == [] and len(seen) == 4
+
+
+@pytest.mark.runs_without_assets
+def test_the_damage_is_said_plainly():
+    from app.video.frames import describe_damage
+
+    assert describe_damage("e2.mp4", []) is None
+    assert describe_damage("e2.mp4", [(6.83, 8.13)]) == (
+        "e2.mp4 is damaged at 0:06\u20130:08; that part couldn't be read, "
+        "so it has no faces and a reel leaves it out."
+    )
+    assert describe_damage("e2.mp4", [(3725.0, None)]).startswith("e2.mp4 is damaged from 1:02:05 to the end;")
+    many = describe_damage("e2.mp4", [(1, 2), (61, 63), (121, 122), (181, 183)])
+    assert many == (
+        "e2.mp4 is damaged at 0:01\u20130:02, at 1:01\u20131:03 and 2 more places; those parts "
+        "couldn't be read, so they have no faces and a reel leaves them out."
+    )

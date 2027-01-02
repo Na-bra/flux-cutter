@@ -1574,12 +1574,19 @@ def test_two_exports_to_one_file_are_refused(bridge, monkeypatch, tmp_path):
     ran for half an hour, gone -- so the name has to be changed first."""
     encode = FakeEncode(hold="out.mp4")
     queued_exports(bridge, monkeypatch, tmp_path, ["out.mp4"], encode)
+    # Running, not still waiting for the queue's thread to take it up: on a
+    # busy machine it could be either, and the count below says which.
+    assert encode.running.wait(5), "the first export never started"
 
     refused = bridge.start_export(str(tmp_path), "out.mp4", "libx264", "Standard")
 
     assert refused["started"] is False
     assert "out.mp4" in refused["reason"] and "name" in refused["reason"]
     assert refused["waiting"] == 0
+
+    encode.release()
+    assert bridge._queue.wait(5)
+    assert encode.written == ["out.mp4"]
 
 
 def test_the_page_draws_the_queue_and_can_act_on_every_row():
@@ -2426,6 +2433,34 @@ def test_not_them_keeps_that_name_off_that_card(bridge):
 
     assert declined["applied"] is True
     assert declined["people"][0]["suggestion"] is None
+
+
+def test_a_scan_read_past_damage_says_where(bridge):
+    import dataclasses
+
+    result = dataclasses.replace(make_scan_result("/videos/e2.mp4"), damaged=[(6.83, 8.13)])
+
+    payload = bridge._scan_payload(result)
+
+    assert payload["damage"] == (
+        "e2.mp4 is damaged at 0:06\u20130:08; that part couldn't be read, "
+        "so it has no faces and a reel leaves it out."
+    )
+    assert bridge._scan_payload(make_scan_result())["damage"] is None
+
+
+def test_the_folder_says_which_of_its_videos_are_damaged(with_folder):
+    import dataclasses
+
+    videos = with_folder._folder.videos
+    videos[1] = dataclasses.replace(videos[1], damaged=[(6.83, 8.13)])
+
+    drawn = with_folder._cast_payload()
+
+    assert drawn["damaged"] == [
+        "e2.mp4 is damaged at 0:06\u20130:08; that part couldn't be read, "
+        "so it has no faces and a reel leaves it out."
+    ]
 
 
 def test_a_person_in_a_folder_is_offered_a_name_from_elsewhere(with_folder):

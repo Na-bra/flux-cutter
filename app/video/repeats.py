@@ -45,7 +45,7 @@ import av
 import cv2
 import numpy as np
 
-from app.video.frames import skip_nonreference_frames
+from app.video.frames import decode_past_damage, skip_nonreference_frames
 from app.video.timeline import AppearanceInterval
 
 # Seconds between fingerprinted frames: the scans' own default interval.
@@ -155,7 +155,7 @@ def fingerprint(path: Path, interval: float = FINGERPRINT_INTERVAL) -> Fingerpri
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
         skip_nonreference_frames(stream)
-        for frame in container.decode(stream):
+        for frame in decode_past_damage(container, stream):
             collector.add(frame)
     finally:
         container.close()

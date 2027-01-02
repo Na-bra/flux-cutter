@@ -150,6 +150,27 @@ def test_one_bad_episode_does_not_end_the_season(tmp_path, reference, monkeypatc
     assert outcomes[2].reel_seconds == 20.0
 
 
+def test_an_episode_with_no_picture_is_left_out_and_the_season_goes_on(tmp_path, reference, monkeypatch):
+    from app.video.frames import FrameExtractionError
+
+    folder = tmp_path / "season"
+    for name in ("e1.mp4", "e2.mp4", "e3.mp4"):
+        video(folder, name)
+
+    def no_picture(container, **kwargs):
+        if kwargs["video_path"].name == "e2.mp4":
+            raise FrameExtractionError("The container does not contain a video stream.")
+        return FakeExport(kwargs["output_path"], seconds=20.0)
+
+    monkeypatch.setattr(app_main, "load_video", fake_container)
+    monkeypatch.setattr(app_main, "run_export", no_picture)
+
+    outcomes = run_batch([folder], reference, tmp_path / "reels", export_settings={})
+
+    assert [o.succeeded for o in outcomes] == [True, False, True]
+    assert "video stream" in outcomes[1].skipped_because
+
+
 def test_a_video_with_nothing_worth_cutting_is_a_skip_not_a_crash(
     tmp_path, reference, monkeypatch
 ):
