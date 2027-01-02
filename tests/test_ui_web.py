@@ -1328,6 +1328,8 @@ class FakeEncode:
 
     def __init__(self, hold="first.mp4"):
         self.written = []
+        # The video each reel was cut from, in the order they were cut.
+        self.cut_from = []
         self.hold = hold
         self.running = threading.Event()
         self.let_go = threading.Event()
@@ -1337,6 +1339,7 @@ class FakeEncode:
             self.running.set()
             assert self.let_go.wait(5), "the held export was never let go"
         self.written.append(output.name)
+        self.cut_from.append(result.video_path.name)
         output.write_bytes(b"a reel")
 
     def release(self) -> None:
@@ -3424,18 +3427,25 @@ def test_each_tab_keeps_its_own_scene_pack_length(tabbed):
 
 
 def test_an_export_from_one_tab_cuts_that_tab_s_video(tabbed, monkeypatch, tmp_path):
-    encode = FakeEncode()
+    # Held until the other tab is open, so the switch happens mid-export,
+    # and so the job is still in the queue when the answer lists it: a fake
+    # encode that ran straight through could finish before the answer was
+    # made, on a busy machine, and leave the queue empty.
+    encode = FakeEncode(hold="out.mp4")
     monkeypatch.setattr(tabbed, "_ensure_source_available", lambda: True)
     monkeypatch.setattr(web, "export", encode)
     tabbed.open_tab("/videos/ep2.mp4")
     tabbed.select_person(0, "")
 
     answer = tabbed.start_export(str(tmp_path), "out.mp4", "libx264", "Standard")
+    assert encode.running.wait(5), "the export never started"
     tabbed.open_tab("/videos/ep1.mp4")
+    encode.release()
     assert tabbed._queue.wait(5)
 
     assert answer["queue"][0]["detail"] == "out.mp4, from ep2.mp4"
     assert encode.written == ["out.mp4"]
+    assert encode.cut_from == ["ep2.mp4"]
 
 
 def test_closing_the_tab_on_screen_shows_the_one_beside_it(tabbed):
